@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from typing import Optional, Tuple
+from functools import lru_cache
 
 import numpy as np
 
 
+@lru_cache(maxsize=8)
 def make_grid(size: int) -> Tuple[np.ndarray, np.ndarray]:
     """Return normalized [-1, 1] x, y meshgrids of shape [size, size]."""
     coords = np.linspace(-1.0, 1.0, size, dtype=np.float32)
     xx, yy = np.meshgrid(coords, coords)
+    xx.flags.writeable = yy.flags.writeable = False
     return xx, yy
 
 

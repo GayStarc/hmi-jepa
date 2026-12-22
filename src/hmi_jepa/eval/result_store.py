@@ -32,7 +32,7 @@ class ResultStore:
 
     def append(self, record: ResultRecord) -> None:
         with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(asdict(record), sort_keys=True) + "\n")
+            f.write(json.dumps(asdict(record), sort_keys=True, allow_nan=False) + "\n")
 
     def load_all(self) -> List[ResultRecord]:
         if not self.path.exists():

@@ -8,7 +8,6 @@ from .metrics import (
     compute_relative_risk_rho,
     measure_latency_ms,
 )
-from .physics_diagnostics import run_exact_2d_diagnostics
 from .result_store import ResultRecord, ResultStore
 
 __all__ = [
@@ -22,3 +21,9 @@ __all__ = [
     "ResultRecord",
     "ResultStore",
 ]
+
+
+def run_exact_2d_diagnostics(*args, **kwargs):
+    """Import lazily so running the diagnostics module via -m is warning-free."""
+    from .physics_diagnostics import run_exact_2d_diagnostics as run
+    return run(*args, **kwargs)

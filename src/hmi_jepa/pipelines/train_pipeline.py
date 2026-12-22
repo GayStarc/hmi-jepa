@@ -15,12 +15,12 @@ import yaml
 # Trigger registry registrations on import
 from .. import envs as _envs  # noqa: F401
 from .. import models as _models  # noqa: F401
-from ..eval.metrics import compute_auroc, compute_cf_r2, compute_mcc_spearman, measure_latency_ms
+from ..eval.metrics import compute_auroc, compute_cf_r2, compute_mcc_spearman
 from ..eval.result_store import ResultRecord, ResultStore
-from ..models.controllers import HMIINTACTDirect
-from ..models.transport import HMISparseTransport
+from ..models import CounterfactualPolicy, DenoisedHMI0
+from ..samplers import assert_disjoint_parents
 from ..models.world_model import VisualJEPAWorldModel
-from ..registry import ENV_REGISTRY, TRANSPORT_REGISTRY
+from ..registry import CONTROLLER_REGISTRY, ENV_REGISTRY, TRANSPORT_REGISTRY
 
 
 def _obs_to_tensor(obs: np.ndarray) -> torch.Tensor:
@@ -84,8 +84,10 @@ def collect_disjoint_datasets(
 
     # 2. Coupled forks (IDs: 0 .. n_forks - 1)
     k_obs0, k_a, k_b, k_oa, k_ob, k_rd0, k_ra, k_rb = [], [], [], [], [], [], [], []
+    parents = []
     for _ in range(n_forks):
         fk = env.sample_coupled_fork(rng)
+        parents.append(fk.parent_state)
         k_obs0.append(fk.parent_obs)
         k_a.append(fk.action_a)
         k_b.append(fk.action_b)
@@ -97,8 +99,10 @@ def collect_disjoint_datasets(
 
     # 3. Held-out test parents (IDs: n_forks .. n_forks + n_test_parents - 1)
     t_obs0, t_a, t_b, t_oa, t_ob, t_rd0, t_ra, t_rb = [], [], [], [], [], [], [], []
+    test_parents = []
     for _ in range(n_test_parents):
         fk = env.sample_coupled_fork(rng)
+        test_parents.append(fk.parent_state)
         t_obs0.append(fk.parent_obs)
         t_a.append(fk.action_a)
         t_b.append(fk.action_b)
@@ -108,6 +112,9 @@ def collect_disjoint_datasets(
         t_ra.append(fk.outcome_a.readout)
         t_rb.append(fk.outcome_b.readout)
 
+    assert_disjoint_parents(factual=f_s0, forks=parents, test=test_parents)
+    if len({tuple(state) for state in parents}) != len(parents):
+        raise ValueError("Duplicated fork parent")
     return DatasetBundle(
         factual_obs0=_obs_to_tensor(np.stack(f_obs0)),
         factual_act=torch.tensor(np.stack(f_act), dtype=torch.float32),
@@ -139,6 +146,8 @@ def collect_disjoint_datasets(
 def split_fork_indices(fork_ids: np.ndarray, val_frac: float = 0.15) -> Tuple[np.ndarray, np.ndarray]:
     """Strict 85/15 fork-only train/val split with zero test leakage."""
     n = len(fork_ids)
+    if not 0 < val_frac < 1 or n < 2 or len(np.unique(fork_ids)) != n:
+        raise ValueError("Expected distinct IDs, at least two forks and 0 < val_frac < 1")
     n_val = max(1, int(round(n * val_frac)))
     n_train = max(1, n - n_val)
     return fork_ids[:n_train], fork_ids[n_train:]
@@ -163,7 +172,11 @@ def run_experiment(cfg: Dict[str, Any], fast_smoke: bool = False) -> ResultRecor
     n_fact = 128 if fast_smoke else int(data_cfg.get("n_factual_train", 2048))
     n_forks = 40 if fast_smoke else int(data_cfg.get("n_forks", 256))
     n_test = 32 if fast_smoke else int(data_cfg.get("n_test_parents", 128))
-    data = collect_disjoint_datasets(env, n_factual=n_fact, n_forks=n_forks, n_test_parents=n_test, seed=seed)
+    try:
+        data = collect_disjoint_datasets(env, n_factual=n_fact, n_forks=n_forks, n_test_parents=n_test, seed=seed)
+    finally:
+        if hasattr(env, "close"):
+            env.close()
 
     # Anti-leakage guard
     train_fork_ids, val_fork_ids = split_fork_indices(data.fork_ids, float(data_cfg.get("fork_val_frac", 0.15)))
@@ -177,6 +190,7 @@ def run_experiment(cfg: Dict[str, Any], fast_smoke: bool = False) -> ResultRecor
         regularizer_kwargs=cfg["regularizer"].get("kwargs", {}),
         action_dim=env.action_dim,
         readout_dim=env.readout_dim,
+        geometry=cfg.get("geometry", {}).get("name"),
     ).to(device)
 
     train_cfg = cfg.get("train", {})
@@ -243,7 +257,13 @@ def run_experiment(cfg: Dict[str, Any], fast_smoke: bool = False) -> ResultRecor
             action_dim=env.action_dim,
             **tr_kwargs,
         ).to(device)
-        if isinstance(model_t, HMISparseTransport):
+        if isinstance(model_t, DenoisedHMI0):
+            with torch.no_grad():
+                z = torch.as_tensor(z_fact, device=device)
+                a = data.factual_act.to(device)
+                bank = torch.stack([wm.predict_readout_from_latent(z, a.roll(j, 0))[1] for j in range(16)], 1)
+                model_t.fit_floor(z, bank)
+        if hasattr(model_t, "compute_symmetric_loss"):
             opt_t = torch.optim.AdamW(model_t.parameters(), lr=lr)
             model_t.train()
             for _ in range(tr_epochs):
@@ -285,64 +305,47 @@ def run_experiment(cfg: Dict[str, Any], fast_smoke: bool = False) -> ResultRecor
         err_fac = ((ts_mub - ts_yb) ** 2).sum(dim=-1).cpu().numpy()
         auroc_lvar = compute_auroc(hmi_info["l_var"].cpu().numpy(), (err_cwm > err_fac).astype(np.int64))
 
-    # Stage 3: Train search-free HMI+INTACT-Direct controller
-    controller = HMIINTACTDirect(
-        target_dim=env.readout_dim,
-        action_dim=env.action_dim,
-        hidden_dim=int(cfg.get("controller", {}).get("kwargs", {}).get("hidden_dim", 128)),
-        action_limit=env.action_limit,
+    # Stage 3. Use the configured direct controller and time the complete RGB policy.
+    ctl = cfg.get("controller", {"name": "hmi_intact_direct"})
+    mode = "feat" if ctl["name"] == "hmi_intact_subspace" else ctl.get("mode", "readout")
+    controller = CONTROLLER_REGISTRY.build(
+        ctl["name"], target_dim=wm.latent_dim if mode == "feat" else env.readout_dim,
+        action_dim=env.action_dim, action_limit=env.action_limit, **ctl.get("kwargs", {}),
     ).to(device)
-    opt_fac = torch.optim.AdamW(controller.factual_actor.parameters(), lr=lr)
-    f_rd_loader = DataLoader(
-        TensorDataset(data.factual_rd0, data.factual_rd1, data.factual_act),
-        batch_size=bsz,
-        shuffle=True,
-    )
-    controller.train()
+    actor = getattr(controller, "factual_actor", getattr(controller, "actor", controller))
+    with torch.no_grad():
+        if mode == "feat":
+            start, following = torch.as_tensor(z_fact, device=device), wm.encode(data.factual_obs1.to(device))
+            parent = fk_z0
+            fk_ya, fk_yb = wm.encode(data.fork_obs_a.to(device)), wm.encode(data.fork_obs_b.to(device))
+            fk_mua, fk_siga = wm.predict_latent(fk_z0, fk_a)
+            fk_mub, fk_sigb = wm.predict_latent(fk_z0, fk_b)
+        else:
+            start, following = data.factual_rd0, data.factual_rd1
+            parent = data.fork_rd0.to(device)
+    opt_fac = torch.optim.AdamW(actor.parameters(), lr=lr)
+    loader = DataLoader(TensorDataset(start.cpu(), following.cpu(), data.factual_act), batch_size=bsz, shuffle=True)
     for _ in range(ctrl_epochs):
-        for y0, y1, act in f_rd_loader:
-            y0, y1, act = y0.to(device), y1.to(device), act.to(device)
+        for y0, y1, act in loader:
             opt_fac.zero_grad()
-            loss = controller.factual_actor.factual_loss(y0, y1, act)
+            loss = actor.factual_loss(y0.to(device), y1.to(device), act.to(device))
             loss.backward()
             opt_fac.step()
+    actor.requires_grad_(False)
+    if hasattr(controller, "compute_fork_loss"):
+        opt_corr = torch.optim.AdamW([p for p in controller.parameters() if p.requires_grad], lr=lr)
+        for _ in range(ctrl_epochs):
+            opt_corr.zero_grad()
+            loss = controller.compute_fork_loss(
+                parent[tr_idx], fk_a[tr_idx], fk_b[tr_idx], fk_ya[tr_idx], fk_yb[tr_idx],
+                (fk_ya-fk_mua)[tr_idx], (fk_yb-fk_mub)[tr_idx], fk_siga[tr_idx], fk_sigb[tr_idx],
+            )
+            loss["total"].backward()
+            opt_corr.step()
 
-    opt_corr = torch.optim.AdamW(
-        list(controller.corr_net.parameters())
-        + list(controller.delta_mu_head.parameters())
-        + list(controller.delta_log_std_head.parameters()),
-        lr=lr,
-    )
-    fk_rd0_t = data.fork_rd0.to(device)
-    fk_ra = fk_ya - fk_mua
-    fk_rb = fk_yb - fk_mub
-    for _ in range(ctrl_epochs):
-        opt_corr.zero_grad()
-        l_ctrl = controller.compute_fork_loss(
-            fk_rd0_t[tr_idx], fk_a[tr_idx], fk_b[tr_idx],
-            fk_ya[tr_idx], fk_yb[tr_idx],
-            fk_ra[tr_idx], fk_rb[tr_idx],
-            fk_siga[tr_idx], fk_sigb[tr_idx],
-        )
-        l_ctrl["total"].backward()
-        opt_corr.step()
-
-    controller.eval()
-    # Benchmark synchronized B1 inference latency of search-free HMI+INTACT-Direct
-    sample_o0 = data.test_obs0[:1].to(device)
-    sample_y0 = data.test_rd0[:1].to(device)
-    sample_goal = data.test_rd_b[:1].to(device)
-    sample_a0 = data.test_a[:1].to(device)
-    sample_yobs = data.test_rd_a[:1].to(device)
-
-    def _infer_b1() -> torch.Tensor:
-        with torch.no_grad():
-            z0 = wm.encode(sample_o0)
-            mu0, sig0 = wm.predict_readout_from_latent(z0, sample_a0)
-            r0 = sample_yobs - mu0
-            return controller(sample_y0, sample_goal, sample_a0, sample_yobs, r0, sig0)
-
-    b1_mean_ms, b1_p95_ms = measure_latency_ms(_infer_b1, device=device, n_warmup=5, n_iters=20)
+    policy = CounterfactualPolicy(wm, controller=controller, readout_mode=mode)
+    inputs = tuple(x[:64].to(device) for x in (data.test_obs0, data.test_a, data.test_obs_a, data.test_obs_b))
+    timing = policy.benchmark(inputs, n_warmup=5, n_iters=5 if fast_smoke else 20)
 
     record = ResultRecord(
         run_id=f"{env_cfg['name']}_{tr_cfg['name']}_s{seed}",
@@ -352,15 +355,14 @@ def run_experiment(cfg: Dict[str, Any], fast_smoke: bool = False) -> ResultRecor
         regularizer=cfg["regularizer"]["name"],
         transport=tr_cfg["name"],
         controller=cfg.get("controller", {}).get("name", "hmi_intact_direct"),
-        readout_mode="readout",
+        readout_mode=mode,
         seed=seed,
         metrics={
             "mcc": mcc,
             "cf_r2_cwm": cf_r2_cwm,
             "cf_r2_hmi": cf_r2_hmi,
             "auroc_lvar": auroc_lvar if not np.isnan(auroc_lvar) else -1.0,
-            "b1_latency_ms": b1_mean_ms,
-            "b1_p95_ms": b1_p95_ms,
+            **timing,
             "selected_lambda_lin": float(best_lambda),
         },
         meta={"device": str(device), "fast_smoke": fast_smoke},

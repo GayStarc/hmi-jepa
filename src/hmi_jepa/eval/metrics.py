@@ -106,6 +106,8 @@ def measure_latency_ms(
     n_iters: int = 50,
 ) -> Tuple[float, float]:
     """Synchronized mean and p95 latency in milliseconds (CUDA Events on GPU, perf_counter on CPU)."""
+    if n_iters < 1 or n_warmup < 0:
+        raise ValueError("Latency timing requires positive iterations and nonnegative warmup.")
     for _ in range(n_warmup):
         fn()
 
@@ -115,9 +117,9 @@ def measure_latency_ms(
         for _ in range(n_iters):
             start = torch.cuda.Event(enable_timing=True)
             end = torch.cuda.Event(enable_timing=True)
-            start.record()
+            start.record(torch.cuda.current_stream(device))
             fn()
-            end.record()
+            end.record(torch.cuda.current_stream(device))
             torch.cuda.synchronize(device)
             times.append(start.elapsed_time(end))
     else:

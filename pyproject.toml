@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hmi-jepa"
-version = "3.0.0"
+version = "4.0.0"
 description = "Hindsight Mental-Model Imagination JEPA (HMI-JEPA) & CF-LeapBench 2D/3D Counterfactual World Models"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,6 +23,7 @@ mujoco = [
 ]
 dev = [
     "pytest>=7.4",
+    "hypothesis>=6.90",
 ]
 
 [tool.setuptools.packages.find]

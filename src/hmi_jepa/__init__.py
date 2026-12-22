@@ -5,6 +5,8 @@ from .registry import (
     ENCODER_REGISTRY,
     ENV_REGISTRY,
     REGULARIZER_REGISTRY,
+    SAMPLER_REGISTRY,
+    GEOMETRY_REGISTRY,
     TRANSPORT_REGISTRY,
 )
 
@@ -12,7 +14,12 @@ __all__ = [
     "ENV_REGISTRY",
     "ENCODER_REGISTRY",
     "REGULARIZER_REGISTRY",
+    "SAMPLER_REGISTRY",
+    "GEOMETRY_REGISTRY",
     "TRANSPORT_REGISTRY",
     "CONTROLLER_REGISTRY",
 ]
-__version__ = "3.0.0"
+__version__ = "4.0.0"
+
+# Load registration decorators consistently, including for library-only callers.
+from . import envs, models, samplers  # noqa: E402,F401

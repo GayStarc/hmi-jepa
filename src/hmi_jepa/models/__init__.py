@@ -10,6 +10,7 @@ from .controllers import (
 from .encoders import CoordConvCNN, PatchViTTiny, PixelAE, VanillaCNN
 from .regularizers import (
     AJEPABundle,
+    AJEPAIDMBundle,
     ForkLookbackBundle,
     InverseDynamicsHead,
     LookbackHead,
@@ -24,9 +25,16 @@ from .transport import (
     RigidCWM,
     exact_linear_bayes_transport,
 )
+from .denoised import DenoisedHMI0, MixtureTransport, SpatialResidualGate
+from .geometry import MonotoneUnwarp
+from .intent import BeliefHMIINTACTDirect, SubspaceHMIINTACTDirect
+from .policy import CounterfactualPolicy
 from .world_model import VisualJEPAWorldModel
 
 __all__ = [
+    "CounterfactualPolicy",
+    "AJEPAIDMBundle", "DenoisedHMI0", "MixtureTransport", "SpatialResidualGate",
+    "MonotoneUnwarp", "BeliefHMIINTACTDirect", "SubspaceHMIINTACTDirect",
     "VanillaCNN",
     "CoordConvCNN",
     "PatchViTTiny",

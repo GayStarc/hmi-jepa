@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..registry import ENCODER_REGISTRY, REGULARIZER_REGISTRY
+from ..registry import ENCODER_REGISTRY, REGULARIZER_REGISTRY, GEOMETRY_REGISTRY
 
 
 class _MLPHead(nn.Module):
@@ -48,12 +48,17 @@ class VisualJEPAWorldModel(nn.Module):
         action_dim: int,
         readout_dim: int,
         hidden_dim: int = 256,
+        geometry: Optional[str] = None,
+        residual_readout: bool = False,
     ) -> None:
         super().__init__()
         self.encoder = ENCODER_REGISTRY.build(encoder_name, **encoder_kwargs)
         self.latent_dim = int(self.encoder.latent_dim)
         self.action_dim = int(action_dim)
         self.readout_dim = int(readout_dim)
+        self.geometry = (GEOMETRY_REGISTRY.build(geometry, latent_dim=self.latent_dim)
+                         if geometry else None)
+        self.residual_readout = residual_readout
         self.is_pixel_ae = encoder_name == "pixel_ae"
 
         self.regularizer = REGULARIZER_REGISTRY.build(
@@ -74,7 +79,17 @@ class VisualJEPAWorldModel(nn.Module):
         self.var_head_rd = _MLPHead(self.latent_dim + self.action_dim, self.readout_dim, hidden_dim // 2)
 
     def encode(self, obs: torch.Tensor) -> torch.Tensor:
-        return self.encoder(obs)
+        return self.coordinates(self.encoder(obs))
+
+    def coordinates(self, raw):
+        # A-JEPA regularizes sigmoid(raw). Dynamics and transport share its inverse link.
+        return self.geometry(raw.sigmoid()) if self.geometry is not None else raw
+
+    def encode_with_spatial(self, obs):
+        spatial = self.encoder.encode_spatial(obs)
+        if hasattr(self.encoder, "from_spatial"):
+            return self.coordinates(self.encoder.from_spatial(obs, spatial)), spatial
+        return self.encode(obs), spatial
 
     def predict_latent(self, z_t: torch.Tensor, action: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         inp = torch.cat([z_t, action], dim=-1)
@@ -86,6 +101,8 @@ class VisualJEPAWorldModel(nn.Module):
     def predict_readout_from_latent(self, z_t: torch.Tensor, action: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         inp = torch.cat([z_t.detach(), action], dim=-1)
         mu = self.predictor_rd(inp)
+        if self.residual_readout:
+            mu = mu + self.probe_readout(z_t)
         log_std = torch.clamp(self.var_head_rd(inp), min=-5.0, max=2.0)
         sigma = torch.exp(log_std)
         return mu, sigma
@@ -106,10 +123,12 @@ class VisualJEPAWorldModel(nn.Module):
             recon_next, z_next = self.encoder.reconstruction_loss(obs_next)
             ae_loss = 0.5 * (recon_t + recon_next)
         else:
-            z_t = self.encode(obs_t)
-            z_next = self.encode(obs_next)
+            z_t = self.encoder(obs_t)
+            z_next = self.encoder(obs_next)
             ae_loss = z_t.new_zeros(())
 
+        reg_out = self.regularizer(z_t, action, z_next)
+        z_t, z_next = self.coordinates(z_t), self.coordinates(z_next)
         # Forward latent prediction MSE
         inp = torch.cat([z_t, action], dim=-1)
         mu_z = z_t + self.predictor_z(inp)
@@ -121,7 +140,6 @@ class VisualJEPAWorldModel(nn.Module):
         res_sq_z = (z_next.detach() - mu_z.detach()) ** 2
         var_loss_z = 0.5 * (res_sq_z / var_z + 2.0 * log_std_z).mean()
 
-        reg_out = self.regularizer(z_t, action, z_next)
         total = pred_loss + 0.1 * var_loss_z + reg_out["total_reg"] + ae_loss
 
         out: Dict[str, torch.Tensor] = {

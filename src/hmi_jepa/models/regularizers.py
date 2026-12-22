@@ -214,3 +214,10 @@ class ForkLookbackBundle(BaseRegularizerBundle):
             sigreg_weight=sigreg_weight,
             lookback_weight=lookback_weight,
         )
+
+
+@REGULARIZER_REGISTRY.register("a_jepa_idm")
+class AJEPAIDMBundle(BaseRegularizerBundle):
+    """Combine bounded-coordinate uniformity and action recovery."""
+    def __init__(self, latent_dim, action_dim, ajepa_weight=.1, idm_weight=.5, **kwargs):
+        super().__init__(latent_dim, action_dim, ajepa_weight=ajepa_weight, idm_weight=idm_weight, **kwargs)

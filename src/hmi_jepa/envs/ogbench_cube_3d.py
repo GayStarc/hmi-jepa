@@ -19,16 +19,6 @@ from .renderer import (
 )
 
 
-def _try_import_mujoco_ogbench() -> bool:
-    try:
-        import mujoco  # noqa: F401
-        import ogbench  # noqa: F401
-        return True
-    except Exception:
-        return False
-
-
-@ENV_REGISTRY.register("ogbench_cube_3d")
 class OGBenchCube3DEnv(CounterfactualEnv):
     """3D UR5e + purple cube manipulation environment matching Section 4.1 of main.pdf.
 
@@ -37,8 +27,8 @@ class OGBenchCube3DEnv(CounterfactualEnv):
       - 'cube_gain': 3D multiplicative gain fault a * (0.54 + 0.48 * eps).
 
     State (6D, meters in workspace frame): [ee_x, ee_y, ee_z, cube_x, cube_y, cube_z].
-    If MuJoCo + OGBench are installed and prefer_mujoco=True, uses the real simulator backend;
-    otherwise falls back seamlessly to an exact zero-error-restorable 3D rigid-body & perspective renderer.
+    Direct construction uses analytic dynamics. Use the registry factory
+    to select MuJoCo physics with an analytic fallback.
     """
 
     name = "ogbench_cube_3d"
@@ -62,7 +52,7 @@ class OGBenchCube3DEnv(CounterfactualEnv):
         self.regime = regime
         self.macro_steps = int(macro_steps)
         self.step_scale = float(step_scale)
-        self.backend = "mujoco" if (prefer_mujoco and _try_import_mujoco_ogbench()) else "analytic_3d"
+        self.backend = "analytic_3d"  # Do not infer physics from installed packages.
         self.ee_radius = 0.032
         self.cube_half = 0.025
         self.contact_dist = self.ee_radius + self.cube_half
@@ -201,3 +191,18 @@ class OGBenchCube3DEnv(CounterfactualEnv):
         # Closed Robotiq gripper tip
         draw_circle(img, xx, yy, eu, ev, 0.068 * esc, (0.15, 0.17, 0.21), outline=(0.82, 0.84, 0.88))
         return img
+
+
+@ENV_REGISTRY.register("ogbench_cube_3d")
+def build_cube(prefer_mujoco=True, require_mujoco=False, **kwargs):
+    """Select real physics when available. Fail loudly if the run requires it."""
+    if prefer_mujoco or require_mujoco:
+        try:
+            from .mujoco_cube import MuJoCoCube
+            return MuJoCoCube(**kwargs)
+        except (ImportError, OSError, RuntimeError) as exc:
+            if require_mujoco:
+                raise
+            import logging
+            logging.getLogger(__name__).warning("Using analytic Cube fallback (%s)", exc)
+    return OGBenchCube3DEnv(prefer_mujoco=False, **kwargs)

@@ -175,6 +175,9 @@ class PixelAE(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.encoder(x)
 
+    def encode_spatial(self, x: torch.Tensor) -> torch.Tensor:
+        return self.encoder.encode_spatial(x)
+
     def decode(self, z: torch.Tensor) -> torch.Tensor:
         h = self.fc_dec(z).view(z.shape[0], self._base_c * 4, 4, 4)
         return self.decoder(h)
@@ -183,3 +186,35 @@ class PixelAE(nn.Module):
         z = self.encoder(x)
         recon = self.decode(z)
         return F.mse_loss(recon, x), z
+
+
+@ENCODER_REGISTRY.register("coord_moments")
+class CoordConvMoments(CoordConvCNN):
+    """CoordConv with a soft spatial-moment skip for small, saturated RGB regions.
+
+    Six opponent colors plus light/dark responses. No segmentation masks or
+    environment-specific templates. Shared by all methods in the fast benchmark.
+    """
+    def __init__(self, latent_dim=48, base_channels=16, image_size=64):
+        if latent_dim <= 24:
+            raise ValueError("At least one learned dimension is required")
+        super().__init__(latent_dim=latent_dim-24, base_channels=base_channels)
+        self.latent_dim = latent_dim
+        v = torch.linspace(-1, 1, image_size)
+        y, x = torch.meshgrid(v, v, indexing="ij")
+        self.register_buffer("grid", torch.stack([x, y]).flatten(1).T.contiguous())
+        # Primary and complementary colors, followed by luminance and its inverse.
+        rgb = torch.eye(3)*1.5 - .5
+        gray = torch.ones(1, 3)/3
+        self.register_buffer("colors", torch.cat([rgb, -rgb, gray, -gray])[:, :, None, None])
+        self.register_buffer("threshold", torch.tensor([-.08]*6 + [-.65, .22]))
+
+    def from_spatial(self, obs, spatial):
+        response = F.linear(obs.flatten(2).transpose(1, 2), self.colors.flatten(1), self.threshold).relu().square().transpose(1, 2)
+        mass = response.sum(-1, keepdim=True)
+        center = (response @ self.grid) / (mass + 1e-4)
+        moments = torch.cat((center * 3, torch.log1p(mass)*.25), -1)
+        return torch.cat((self.proj(spatial), moments.flatten(1)), -1)
+
+    def forward(self, x):
+        return self.from_spatial(x, self.encode_spatial(x))
