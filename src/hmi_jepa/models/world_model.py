@@ -114,6 +114,8 @@ class VisualJEPAWorldModel(nn.Module):
         return self.geometry(raw.sigmoid()) if self.geometry is not None else raw
 
     def encode_with_spatial(self, obs):
+        if hasattr(self.encoder, "encode_with_spatial"):
+            return self.encoder.encode_with_spatial(obs)
         spatial = self.encoder.encode_spatial(obs)
         if hasattr(self.encoder, "from_spatial"):
             return self.coordinates(self.encoder.from_spatial(obs, spatial)), spatial

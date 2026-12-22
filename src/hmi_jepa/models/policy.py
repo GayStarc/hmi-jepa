@@ -38,18 +38,23 @@ class CounterfactualPolicy(nn.Module):
         batch = torch.cat(frames)
         if self.spatial:
             z, tokens = wm.encode_with_spatial(batch)
-            changes = token_changes(*tokens.chunk(2))
         else:
-            z = wm.encode(batch)
+            z, tokens = wm.encode(batch), None
+        return self.from_features(z, tokens, action, query, belief, reset, replan)
+
+    def from_features(self, z, tokens, action, query, belief=None, reset=None, replan=False):
+        wm = self.world
+        if self.spatial:
+            changes = token_changes(*tokens.chunk(2))
         y = wm.probe_readout(z) if self.readout else z
-        values = y.chunk(len(frames))
+        values = y.chunk(2 if self.transport is not None else 3)
         start, obs = values[:2]
         if replan:
             start = obs  # previous transition informs the residual, act from the current frame
         if isinstance(self.controller, INTACTDirect):
             return self.controller(start, values[2])
         predictor = wm.predict_readout_from_latent if self.readout else wm.predict_latent
-        z0 = z[: len(parent)]
+        z0 = z[: len(action)]
         if self.transport is not None:
             mu, sigma = predictor(torch.cat((z0, z0)), torch.cat((action, query)))
             ma, mb = mu.chunk(2)
@@ -69,18 +74,45 @@ class CounterfactualPolicy(nn.Module):
         return self.controller(*args)
 
     @torch.inference_mode()
-    def benchmark(self, inputs, *, compile_model=False, n_iters=40, n_warmup=24, cuda_graph=False):
+    def benchmark(
+        self,
+        inputs,
+        *,
+        compile_model=False,
+        n_iters=40,
+        n_warmup=24,
+        cuda_graph=False,
+        batches=(1, 64),
+        head_only=False,
+        replan=False,
+    ):
         module = self.eval()
         if compile_model:
             module = torch.compile(module, mode="reduce-overhead")
         metrics = {}
-        for batch in (1, 64):
+        for batch in batches:
             device = inputs[0].device
             index = torch.arange(batch, device=device) % len(inputs[0])
             args = torch.utils._pytree.tree_map(lambda x: x[index], inputs)
 
-            def run(args=args):
-                return module(*args)
+            if head_only:
+                # Time the entire plug-in starting at CLS + patches, including
+                # PCA, token differencing, dynamics, gating and belief fusion.
+                parent, action, observed, query, *state = args
+                frames = (parent, observed) if self.transport is not None else (parent, observed, query)
+                encoder = self.world.encoder
+                cls, patches = encoder.extract(torch.cat(frames))
+
+                def run():
+                    return self.from_features(
+                        encoder.project(cls, patches), patches, action, query, *state, replan=replan
+                    )
+
+                torch.testing.assert_close(run(), self(*args, replan=replan), atol=2e-4, rtol=2e-4)
+            else:
+
+                def run(args=args):
+                    return module(*args, replan=replan)
 
             if cuda_graph and device.type == "cuda" and not compile_model:
                 # Capture the entire RGB-to-output path with resident inputs.

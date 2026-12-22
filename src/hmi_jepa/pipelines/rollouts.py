@@ -69,7 +69,10 @@ def rollout(env, policy, plan, spec, horizon, render=False):
         if len(snapshots) != 1:
             raise ValueError("Render one episode at a time")
         env.restore_snapshot(snapshots[0])
-        film.append(env.render(size=256, goal_state=plan["target"][0]))
+        # The renderer takes the marker center from the cube coordinates.
+        # A gripper-target replay can supply its own display-only marker.
+        marker = plan.get("display_goal", plan["target"][0])
+        film.append(env.render(size=256, goal_state=marker))
     for t in range(horizon):
         result = policy(parent, act, observed, plan["goal"], belief, replan=t > 0)
         if isinstance(result, tuple):
@@ -83,7 +86,7 @@ def rollout(env, policy, plan, spec, horizon, render=False):
             snapshots[i] = env.get_snapshot()
             outputs.append(out)
         if render:
-            film.append(env.render(size=256, goal_state=plan["target"][0]))
+            film.append(env.render(size=256, goal_state=marker))
         states = np.stack([o.next_state for o in outputs])
         errors.append(np.linalg.norm((states - plan["target"])[:, region], axis=1))
         # The predictor needs the PRE-action frame. At t=0 we retry the

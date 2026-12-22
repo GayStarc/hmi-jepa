@@ -30,10 +30,14 @@ from .geometry import MonotoneUnwarp, SmoothMonotoneUnwarp
 from .mixture_v5 import CrossChannelMixture
 from .belief_v5 import AmortizedT2ZSubspaceController
 from .intent import BeliefHMIINTACTDirect, SubspaceHMIINTACTDirect
+from .dinov3_adapter import FrozenDINOv3
+from .unified_v6 import UnifiedHMI
 from .policy import CounterfactualPolicy
 from .world_model import VisualJEPAWorldModel
 
 __all__ = [
+    "UnifiedHMI",
+    "FrozenDINOv3",
     "CrossChannelMixture",
     "SmoothMonotoneUnwarp",
     "AmortizedT2ZSubspaceController",

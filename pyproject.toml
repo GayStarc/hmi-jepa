@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hmi-jepa"
-version = "5.0.0"
+version = "6.0.0"
 description = "Hindsight Mental-Model Imagination JEPA (HMI-JEPA) & CF-LeapBench 2D/3D Counterfactual World Models"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -17,6 +17,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+foundation = [
+    "transformers==5.20.2",
+    "safetensors>=0.8",
+    "torchvision>=0.29",
+]
 mujoco = [
     "mujoco>=3.2",
     "ogbench>=1.2",

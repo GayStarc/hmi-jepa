@@ -1,6 +1,7 @@
 """Shared factual calibration, training caches, budgeted fitting and acquisition."""
 
 from copy import deepcopy
+from dataclasses import dataclass
 
 import torch
 from torch.nn import functional as F
@@ -17,8 +18,16 @@ def update(opt, loss):
     opt.step()
 
 
+@dataclass(frozen=True)
+class EncodedFrames:
+    latent: torch.Tensor
+    spatial: torch.Tensor
+
+
 @torch.no_grad()
 def encode(wm, images):
+    if isinstance(images, EncodedFrames):
+        return images.latent, images.spatial
     results = [wm.encode_with_spatial(part) for part in images.split(384)]
     return tuple(torch.cat(tensors) for tensors in zip(*results))
 
