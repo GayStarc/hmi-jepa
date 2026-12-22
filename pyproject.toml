@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hmi-jepa"
+version = "3.0.0"
+description = "Hindsight Mental-Model Imagination JEPA (HMI-JEPA) & CF-LeapBench 2D/3D Counterfactual World Models"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "pyyaml>=6.0",
+    "matplotlib>=3.7",
+    "torch>=2.2",
+]
+
+[project.optional-dependencies]
+mujoco = [
+    "mujoco>=3.2",
+    "ogbench>=1.2",
+]
+dev = [
+    "pytest>=7.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,26 @@
+seed: 0
+device: auto
+env:
+  name: wall_bounce
+  kwargs:
+    image_size: 64
+    eta_policy: 0.15
+    distractor: false
+encoder:
+  name: coord_cnn
+  kwargs:
+    latent_dim: 128
+regularizer:
+  name: sigreg_idm
+  kwargs:
+    sigreg_weight: 0.1
+    lookback_weight: 0.1
+    idm_weight: 0.2
+transport:
+  name: hmi_sparse
+  kwargs:
+    low_rank: 4
+controller:
+  name: hmi_intact_direct
+  kwargs:
+    hidden_dim: 128

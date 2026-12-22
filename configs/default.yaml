@@ -1,0 +1,59 @@
+seed: 0
+device: auto
+
+env:
+  name: contact_push
+  kwargs:
+    image_size: 64
+    disturbance_mode: actuator_offset
+    distractor: false
+
+data:
+  n_factual_train: 2048
+  n_factual_val: 256
+  n_forks: 256
+  fork_val_frac: 0.15
+  n_test_parents: 128
+  n_alt_actions: 3
+  n_mc_oracle: 32
+
+encoder:
+  name: coord_cnn
+  kwargs:
+    latent_dim: 256
+    in_channels: 3
+
+regularizer:
+  name: sigreg_idm
+  kwargs:
+    sigreg_weight: 0.1
+    lookback_weight: 0.1
+    idm_weight: 0.5
+
+transport:
+  name: hmi_sparse
+  kwargs:
+    low_rank: 4
+    lambda_lin_grid: [1.0e-4, 1.0e-3, 1.0e-2, 1.0e-1]
+    lambda_nl: 1.0e-3
+    tau_gate: 1.0e-3
+
+controller:
+  name: hmi_intact_direct
+  kwargs:
+    hidden_dim: 128
+    n_cem_candidates: 384
+    guarded_perturbations: 32
+    guarded_sigma: 0.25
+
+train:
+  wm_epochs: 15
+  transport_epochs: 30
+  controller_epochs: 25
+  batch_size: 128
+  lr: 1.0e-3
+
+eval:
+  n_planning_episodes: 100
+  goal_tolerance: 0.15
+  output_dir: runs/default
