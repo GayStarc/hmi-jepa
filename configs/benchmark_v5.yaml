@@ -1,0 +1,38 @@
+seeds: [0, 1, 2]
+cache_workers: 3
+device: auto
+output_dir: runs/v5_benchmark
+encoder: {name: coord_moments, kwargs: {latent_dim: 48, base_channels: 16}}
+regularizer: {name: sigreg_idm, kwargs: {sigreg_weight: 0.15, idm_weight: 1.5, lookback_weight: 0.1}}
+geometry: {name: monotone_unwarp, regularizer: {name: a_jepa_idm, kwargs: {ajepa_weight: 0.06, idm_weight: 1.5}}}
+transports:
+  rigid_cwm: {}
+  hmi_0: {tau_gate: 0.001}
+  hmi_sparse: {hidden_dim: 64}
+  hmi_0_denoised: {gamma: 2.0, floor_fraction: 0.85, spatial: true}
+  hmi_moe: {gamma: 2.0, floor_fraction: 0.85, spatial: true, modes: 4, mode_std: 0.45}
+  hmi_moe_v5: {gamma: 2.0, floor_fraction: 0.85, spatial: true, modes: 4, rank: 4, min_std: 0.06, max_std: 2.0}
+controllers:
+  intact_direct: {mode: readout}
+  cwm_intact_direct: {mode: readout}
+  hmi_intact_direct: {mode: readout}
+  hmi_intact_subspace: {mode: feat, intent_dim: 16}
+  belief_hmi_intact_direct: {mode: readout, decay: 0.55}
+  subspace_belief_v5: {mode: feat, intent_dim: 16, rho: 1.0}
+samplers:
+  random: {}
+  ensemble: {variance_weight: 0.1}
+  pseudo_fork: {window: 3, bandwidth: 0.7, max_distance: 1.5}
+  d_optimal_active: {ridge: 0.25, quantile: 0.9}
+  contrastive_pseudo_fork: {window: 3, min_contrast: 0.4, tau_z: 0.15, tau_t: 2.0, episode_cap: 3, min_bw: 0.05, max_bw: 1.5}
+smooth_geometry: smooth_monotone_unwarp
+mask: {fraction: 0.25, weight: 0.1, regimes: [contact_push, cube_contact]}
+data: {factual: 3072, forks: 384, test: 768, episodes: 112, persistence: 5}
+train: {batch: 192, wm_epochs: 14, calibration_steps: 275, head_steps: 80, actor_steps: 320, lr: 0.002}
+eval: {budgets: [16, 32, 64, 128], warm_start: 8, plans: 64, horizon: 4, latency_iters: 100, cuda_graph: true, compile: false}
+regimes:
+  drift_boat: {env: drift_boat, kwargs: {eddy_length: 2.5}, target: [0, 2], tolerance: 0.12}
+  gain_reach: {env: gain_reach, kwargs: {gain_lambda: 1.0}, target: [0, 2], tolerance: 0.20}
+  contact_push: {env: contact_push, kwargs: {}, target: [2, 4], tolerance: 0.08}
+  cube_contact: {env: ogbench_cube_3d, kwargs: {regime: cube_contact, require_mujoco: true}, target: [3, 6], tolerance: 0.020}
+  cube_gain: {env: ogbench_cube_3d, kwargs: {regime: cube_gain, require_mujoco: true}, target: [0, 3], tolerance: 0.030}

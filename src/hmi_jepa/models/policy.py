@@ -6,6 +6,7 @@ from torch import nn
 from ..eval.metrics import measure_latency_ms
 from .controllers import CWMINTACTDirect, INTACTDirect
 from .denoised import token_changes
+from .belief_v5 import AmortizedT2ZSubspaceController
 from .intent import BeliefHMIINTACTDirect
 
 
@@ -23,6 +24,8 @@ class CounterfactualPolicy(nn.Module):
             raise ValueError("Specify one transport or one controller")
         if readout_mode not in ("feat", "readout"):
             raise ValueError("Unknown coordinate mode")
+        if isinstance(controller, AmortizedT2ZSubspaceController) and readout_mode != "feat":
+            raise ValueError("Precision belief is feature-only")
         self.world = world_model
         self.transport = transport
         self.controller = controller
@@ -59,20 +62,41 @@ class CounterfactualPolicy(nn.Module):
         if isinstance(self.controller, CWMINTACTDirect):
             return self.controller(start, values[2], obs - ma)
         args = (start, values[2], action, obs, obs - ma, sa)
+        if isinstance(self.controller, AmortizedT2ZSubspaceController):
+            return self.controller.step(*args, belief, reset, parent=z0)
         if isinstance(self.controller, BeliefHMIINTACTDirect):
             return self.controller.step(*args, belief, reset)
         return self.controller(*args)
 
     @torch.inference_mode()
-    def benchmark(self, inputs, *, compile_model=False, n_iters=40, n_warmup=8):
+    def benchmark(self, inputs, *, compile_model=False, n_iters=40, n_warmup=24, cuda_graph=False):
         module = self.eval()
         if compile_model:
             module = torch.compile(module, mode="reduce-overhead")
         metrics = {}
         for batch in (1, 64):
-            args = tuple(x[torch.arange(batch, device=x.device) % len(x)] for x in inputs)
-            mean, p95 = measure_latency_ms(
-                lambda args=args: module(*args), inputs[0].device, n_warmup, n_iters
-            )
+            device = inputs[0].device
+            index = torch.arange(batch, device=device) % len(inputs[0])
+            args = torch.utils._pytree.tree_map(lambda x: x[index], inputs)
+
+            def run(args=args):
+                return module(*args)
+
+            if cuda_graph and device.type == "cuda" and not compile_model:
+                # Capture the entire RGB-to-output path with resident inputs.
+                # Keep graph outputs live and verify replay against eager execution.
+                stream = torch.cuda.Stream(device=device)
+                stream.wait_stream(torch.cuda.current_stream(device))
+                with torch.cuda.stream(stream):
+                    for _ in range(4):
+                        expected = run()
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=stream):
+                        actual = run()
+                    graph.replay()
+                torch.cuda.current_stream(device).wait_stream(stream)
+                torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
+                run = graph.replay
+            mean, p95 = measure_latency_ms(run, device, n_warmup, n_iters)
             metrics.update({f"b{batch}_latency_ms": mean, f"b{batch}_p95_ms": p95})
         return metrics

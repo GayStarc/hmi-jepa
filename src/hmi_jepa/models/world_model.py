@@ -50,14 +50,15 @@ class VisualJEPAWorldModel(nn.Module):
         hidden_dim: int = 256,
         geometry: Optional[str] = None,
         residual_readout: bool = False,
+        mask_fraction: float = 0.0,
+        mask_weight: float = 0.1,
     ) -> None:
         super().__init__()
         self.encoder = ENCODER_REGISTRY.build(encoder_name, **encoder_kwargs)
         self.latent_dim = int(self.encoder.latent_dim)
         self.action_dim = int(action_dim)
         self.readout_dim = int(readout_dim)
-        self.geometry = (GEOMETRY_REGISTRY.build(geometry, latent_dim=self.latent_dim)
-                         if geometry else None)
+        self.geometry = GEOMETRY_REGISTRY.build(geometry, latent_dim=self.latent_dim) if geometry else None
         self.residual_readout = residual_readout
         self.is_pixel_ae = encoder_name == "pixel_ae"
 
@@ -77,6 +78,33 @@ class VisualJEPAWorldModel(nn.Module):
         self.readout_probe = nn.Linear(self.latent_dim, self.readout_dim)
         self.predictor_rd = _MLPHead(self.latent_dim + self.action_dim, self.readout_dim, hidden_dim // 2)
         self.var_head_rd = _MLPHead(self.latent_dim + self.action_dim, self.readout_dim, hidden_dim // 2)
+
+        if not 0 <= mask_fraction < 1 or mask_weight < 0:
+            raise ValueError("Invalid spatial mask configuration")
+        self.mask_fraction, self.mask_weight = mask_fraction, mask_weight
+        if mask_fraction:
+            channels = getattr(self.encoder, "spatial_channels", getattr(self.encoder, "embed_dim", None))
+            if channels is None:
+                raise ValueError("Spatial masking requires convolutional maps or patch tokens")
+            self.token_predictor = nn.Sequential(
+                nn.Linear(2 * channels + action_dim, 64), nn.SiLU(), nn.Linear(64, channels)
+            )
+
+    def masked_innovations(self, before, after, action):
+        """Mask exact counts at t. Regress detached innovations at visible positions."""
+        if before.ndim == 4:
+            before, after = (x.flatten(2).transpose(1, 2) for x in (before, after))
+        batch, n, _ = before.shape
+        count = max(1, round(self.mask_fraction * n))
+        if count >= n:
+            raise ValueError("Mask would remove all context")
+        keep = torch.rand((batch, n), device=before.device).argsort(1)[:, count:]
+        idx = keep.unsqueeze(-1).expand(-1, -1, before.size(-1))
+        visible = before.gather(1, idx)
+        context = visible.mean(1, keepdim=True).expand_as(visible)
+        actions = action[:, None].expand(-1, n - count, -1)
+        pred = self.token_predictor(torch.cat((visible, context, actions), -1))
+        return F.mse_loss(pred, (after - before).detach().gather(1, idx))
 
     def encode(self, obs: torch.Tensor) -> torch.Tensor:
         return self.coordinates(self.encoder(obs))
@@ -98,7 +126,9 @@ class VisualJEPAWorldModel(nn.Module):
         sigma = torch.exp(log_std)
         return mu, sigma
 
-    def predict_readout_from_latent(self, z_t: torch.Tensor, action: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def predict_readout_from_latent(
+        self, z_t: torch.Tensor, action: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         inp = torch.cat([z_t.detach(), action], dim=-1)
         mu = self.predictor_rd(inp)
         if self.residual_readout:
@@ -118,7 +148,12 @@ class VisualJEPAWorldModel(nn.Module):
         readout_t: Optional[torch.Tensor] = None,
         readout_next: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
-        if self.is_pixel_ae:
+        if self.mask_fraction and hasattr(self.encoder, "from_spatial"):
+            before, after = (self.encoder.encode_spatial(x) for x in (obs_t, obs_next))
+            z_t = self.encoder.from_spatial(obs_t, before)
+            z_next = self.encoder.from_spatial(obs_next, after)
+            ae_loss = z_t.new_zeros(())
+        elif self.is_pixel_ae:
             recon_t, z_t = self.encoder.reconstruction_loss(obs_t)
             recon_next, z_next = self.encoder.reconstruction_loss(obs_next)
             ae_loss = 0.5 * (recon_t + recon_next)
@@ -150,6 +185,12 @@ class VisualJEPAWorldModel(nn.Module):
             **reg_out,
         }
 
+        if self.mask_fraction:
+            if not hasattr(self.encoder, "from_spatial"):
+                before, after = (self.encoder.encode_spatial(x) for x in (obs_t, obs_next))
+            out["masked_innovations"] = self.masked_innovations(before, after, action)
+            out["total"] = out["total"] + self.mask_weight * out["masked_innovations"]
+
         # Detached linear probe & readout heads (never backprop into E_theta)
         if readout_t is not None and readout_next is not None:
             probe_loss = 0.5 * (
@@ -159,7 +200,7 @@ class VisualJEPAWorldModel(nn.Module):
             mu_rd, sigma_rd = self.predict_readout_from_latent(z_t, action)
             rd_pred_loss = F.mse_loss(mu_rd, readout_next)
             res_sq_rd = (readout_next - mu_rd.detach()) ** 2
-            rd_var_loss = 0.5 * (res_sq_rd / (sigma_rd ** 2 + 1e-6) + 2.0 * torch.log(sigma_rd + 1e-6)).mean()
+            rd_var_loss = 0.5 * (res_sq_rd / (sigma_rd**2 + 1e-6) + 2.0 * torch.log(sigma_rd + 1e-6)).mean()
             out["probe_loss"] = probe_loss
             out["rd_pred_loss"] = rd_pred_loss
             out["rd_var_loss"] = rd_var_loss

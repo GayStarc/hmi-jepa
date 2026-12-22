@@ -91,3 +91,107 @@ class ActiveForkEnsemble(nn.Module):
         epistemic = shifts.var(0, unbiased=False).mean(-1)
         l_var, _ = compute_hmi0_violation_and_gate(sigma_a, sigma_b)
         return epistemic + self.variance_weight * l_var
+
+
+@SAMPLER_REGISTRY.register("d_optimal_active")
+class DOptimalActive:
+    """Factual design and sequential weighted log-determinant maximization."""
+
+    def __init__(self, ridge=0.25, quantile=0.9):
+        if ridge <= 0 or not 0 < quantile <= 1:
+            raise ValueError("Invalid D-optimal regularization or clipping quantile")
+        self.ridge, self.quantile = ridge, quantile
+
+    @staticmethod
+    def design(z, a, b, residual, sa, sb):
+        whitened = (residual / (sa + 1e-6)).clamp(-3, 3)
+        x = torch.cat((z, a, b, b - a, whitened, sa, sb), -1)
+        x = (x - x.mean(0)) / x.std(0, unbiased=False).clamp_min(1e-5)
+        return torch.nn.functional.normalize(x, dim=-1)
+
+    def weights(self, score):
+        u = score.clamp_min(0)
+        clipped = u.clamp_max(torch.quantile(u, self.quantile))
+        return (clipped / (u.median() + 1e-8)).clamp(0.5, 2.5).sqrt()
+
+    def acquire(self, design, warm, budgets, score_purchased):
+        """The callback refits on its index argument only, once per round."""
+        if not len(warm) or len(warm.unique()) != len(warm) or warm.min() < 0 or warm.max() >= len(design):
+            raise ValueError("Invalid bootstrap indices")
+        x = design.detach().double()
+        inverse = torch.eye(x.size(-1), device=x.device, dtype=x.dtype) / self.ridge
+        used = torch.zeros(len(x), dtype=torch.bool, device=x.device)
+        selected = []
+
+        def add(i):
+            nonlocal inverse
+            row = x.index_select(0, i.view(1)).squeeze(0)
+            v = inverse @ row
+            inverse = inverse - torch.outer(v, v) / (1 + row @ v)
+            used.index_fill_(0, i.view(1), True)
+            selected.append(i)
+
+        for i in warm:
+            add(i)
+        for budget in budgets:
+            if not len(selected) < budget <= len(x):
+                raise ValueError("Budgets must increase within the acquisition pool")
+            weight = self.weights(score_purchased(torch.stack(selected)).detach())
+            for _ in range(budget - len(selected)):
+                leverage = ((x @ inverse) * x).sum(-1).clamp_min(0)
+                add((weight * leverage.log1p()).masked_fill(used, -torch.inf).argmax())
+        return torch.stack(selected)
+
+
+@SAMPLER_REGISTRY.register("contrastive_pseudo_fork")
+class ContrastivePseudoForkSampler:
+    """Score local interventions without future frames, outcomes or resets."""
+
+    def __init__(
+        self, window=3, min_contrast=0.4, tau_z=0.15, tau_t=2.0, episode_cap=3, min_bw=0.05, max_bw=1.5
+    ):
+        if (
+            window < 1
+            or min_contrast <= 0
+            or min(tau_z, tau_t) <= 0
+            or episode_cap < 1
+            or not 0 < min_bw <= max_bw
+        ):
+            raise ValueError("Invalid contrastive sampling configuration")
+        self.window, self.min_contrast, self.episode_cap = window, min_contrast, episode_cap
+        self.tau_z, self.tau_t, self.min_bw, self.max_bw = tau_z, tau_t, min_bw, max_bw
+
+    @torch.no_grad()
+    def sample(self, z, episode, time, budget, *, action):
+        if budget < 1 or not len(z) == len(episode) == len(time) == len(action):
+            raise ValueError("Expected aligned logs and a positive budget")
+        groups = {}
+        for i, e in enumerate(episode.tolist()):
+            groups.setdefault(e, []).append(i)
+        candidates = [
+            (i, j, abs(int(time[i]) - int(time[j])))
+            for group in groups.values()
+            for i, j in combinations(group, 2)
+            if 0 < abs(int(time[i]) - int(time[j])) <= self.window
+        ]
+        if not candidates:
+            raise ValueError("No local pairs")
+        i, j, gap = torch.tensor(candidates, device=z.device).T
+        d2 = (z[i] - z[j]).square().mean(-1)
+        contrast = (action[i] - action[j]).norm(dim=-1)
+        q = contrast / (d2 + self.tau_z**2).sqrt() * torch.exp(-(gap - 1) / self.tau_t)
+        eligible = torch.where(contrast >= self.min_contrast)[0]
+        order = eligible[q[eligible].argsort(descending=True, stable=True)]
+        counts, selected = {}, []
+        for idx in order.tolist():
+            e = int(episode[candidates[idx][0]])
+            if counts.get(e, 0) < self.episode_cap:
+                counts[e] = counts.get(e, 0) + 1
+                selected.append(idx)
+                if len(selected) == budget:
+                    break
+        if len(selected) != budget:
+            raise ValueError("Insufficient distinct high-contrast local pairs")
+        k = torch.tensor(selected, device=z.device)
+        bw = d2[k].sqrt().median().clamp(self.min_bw, self.max_bw)
+        return i[k], j[k], (-d2[k] / (2 * bw.square())).exp().clamp_min(1e-8)

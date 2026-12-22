@@ -5,7 +5,7 @@ from copy import deepcopy
 import torch
 from torch.nn import functional as F
 
-from ..models import MixtureTransport, VisualJEPAWorldModel
+from ..models import CrossChannelMixture, MixtureTransport, VisualJEPAWorldModel
 from ..models.denoised import token_changes
 from ..registry import CONTROLLER_REGISTRY, SAMPLER_REGISTRY, TRANSPORT_REGISTRY
 from .benchmark_data import Pairs
@@ -23,7 +23,7 @@ def encode(wm, images):
     return tuple(torch.cat(tensors) for tensors in zip(*results))
 
 
-def train_world(cfg, env, factual, geometry=False):
+def train_world(cfg, env, factual, geometry=False, masked=False):
     """Train visual features without readouts, freeze, then fit a detached probe and dynamics."""
     train = cfg["train"]
     enc = cfg["encoder"]
@@ -39,11 +39,17 @@ def train_world(cfg, env, factual, geometry=False):
         hidden_dim=128,
         residual_readout=True,
         geometry=cfg["geometry"]["name"] if geometry else None,
+        mask_fraction=cfg["mask"]["fraction"] if masked else 0.0,
+        mask_weight=cfg["mask"]["weight"] if masked else 0.0,
     ).to(device)
     opt = torch.optim.AdamW(wm.parameters(), lr=train["lr"])
     a = factual.action
+    # Same minibatch order for the spatial mask ablation despite its extra RNG draws.
+    generator = (
+        torch.Generator(device=device).manual_seed(cfg["seed"]) if geometry and "seeds" in cfg else None
+    )
     for _ in range(train["wm_epochs"]):
-        for i in torch.randperm(len(a), device=device).split(train["batch"]):
+        for i in torch.randperm(len(a), device=device, generator=generator).split(train["batch"]):
             loss = wm.compute_factual_loss(factual.parent[i], a[i], factual.observed[i])
             update(opt, loss["total"])
 
@@ -128,11 +134,12 @@ def encode_queries(wm, queries, mode="readout"):
 
 
 @torch.no_grad()
-def pseudo_pairs(wm, logs, sampler, budget):
+def pseudo_pairs(wm, logs, sampler, budget, *, contrastive=False):
     z, sp = encode(wm, logs.parent)
     following, sp1 = encode(wm, logs.observed)
     c = token_changes(sp, sp1)
-    i, j, weights = sampler.sample(z, logs.episode, logs.time, budget)
+    options = {"action": logs.action} if contrastive else {}
+    i, j, weights = sampler.sample(z, logs.episode, logs.time, budget, **options)
     mu, sigma = wm.predict_readout_from_latent(z, logs.action)
     y = wm.probe_readout(following)
     return Pairs(
@@ -187,7 +194,7 @@ def fit_head(head, pairs, train, val=None, val_target=None):
     opt = torch.optim.AdamW((p for p in head.parameters() if p.requires_grad), lr=train["lr"])
     best, best_loss = None, float("inf")
     extra = {}
-    if isinstance(head, MixtureTransport):
+    if isinstance(head, (MixtureTransport, CrossChannelMixture)):
         extra = dict(weights=pairs.weights, z_alt=pairs.z_alt, changes_a=pairs.ca, changes_b=pairs.cb)
     for step in range(train["head_steps"]):
         loss = head.compute_symmetric_loss(*pairs.symmetric_args(), **extra)
@@ -199,10 +206,10 @@ def fit_head(head, pairs, train, val=None, val_target=None):
                 best, best_loss = deepcopy(head.state_dict()), score
     if best is not None:
         head.load_state_dict(best)
-        if isinstance(head, MixtureTransport):
+        if isinstance(head, (MixtureTransport, CrossChannelMixture)):
             with torch.no_grad():
                 raw, info = predict(head, val)
-                head.fit_shrinkage(val.mb + info["anchor"], raw, val_target)
+                head.fit_shrinkage(val.mb + info["anchor"], info.get("branches", raw), val_target)
     return head.eval()
 
 
@@ -261,3 +268,62 @@ def train_actor(cfg, wm, name, mode, factual, pairs):
         )
         update(opt, loss["total"])
     return controller.eval()
+
+
+def sequential_order(cfg, wm, pool, random_order):
+    """Offline oracle. Only purchase() indexes the counterfactual outcomes."""
+    sampler = SAMPLER_REGISTRY.build("d_optimal_active", **cfg["samplers"]["d_optimal_active"])
+    factual = (pool.z, pool.a, pool.b, pool.ya - pool.ma, pool.sa, pool.sb)
+    design = sampler.design(*factual)
+
+    def purchase(indices):
+        bought = pool[indices]
+        scorer = SAMPLER_REGISTRY.build(
+            "ensemble",
+            latent_dim=wm.latent_dim,
+            target_dim=wm.readout_dim,
+            action_dim=wm.action_dim,
+            **cfg["samplers"]["ensemble"],
+        ).to(pool.z.device)
+        n = len(indices)
+        for head in scorer.heads:
+            boot = torch.randint(n, (n,), device=indices.device)
+            fit_head(head, bought[boot], cfg["train"])
+        return scorer(*factual)
+
+    warm = random_order[: cfg["eval"]["warm_start"]]
+    return sampler.acquire(design, warm, cfg["eval"]["budgets"], purchase)
+
+
+def train_precision(cfg, wm, subspace, pairs, logs=None):
+    """Frozen M4 features and actor. No readout heads or physical labels."""
+    actor = build_actor(cfg, wm, "subspace_belief_v5", "feat")
+    actor.factual_actor = deepcopy(subspace.factual_actor).requires_grad_(False)
+    train = cfg["train"]
+    opt = torch.optim.AdamW((p for p in actor.parameters() if p.requires_grad), lr=train["lr"])
+    if logs is not None:
+        z, _ = encode(wm, logs.parent)
+        obs, _ = encode(wm, logs.observed)
+        with torch.no_grad():
+            mu, sigma = wm.predict_latent(z, logs.action)
+        episode = torch.as_tensor(logs.episode, device=z.device).unfold(0, 3, 1)
+        time = torch.as_tensor(logs.time, device=z.device).unfold(0, 3, 1)
+        valid = (episode == episode[:, :1]).all(1) & (time.diff() == 1).all(1)
+        idx = torch.arange(len(z), device=z.device).unfold(0, 3, 1)[valid]
+        if not len(idx):
+            raise ValueError("Belief training requires three consecutive persistent steps")
+        histories = tuple(x[idx] for x in (z, logs.action, obs, obs - mu, sigma))
+    for _ in range(train["head_steps"]):
+        loss = actor.compute_fork_loss(
+            pairs.z,
+            pairs.a,
+            pairs.b,
+            pairs.ya,
+            pairs.yb,
+            pairs.ya - pairs.ma,
+            pairs.yb - pairs.mb,
+            pairs.sa,
+            pairs.sb,
+        )
+        update(opt, loss["total"] + (0.3 * actor.history_loss(histories) if logs is not None else 0.0))
+    return actor.eval()

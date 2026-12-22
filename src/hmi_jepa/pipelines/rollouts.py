@@ -4,7 +4,6 @@ import numpy as np
 import torch
 
 from ..envs import StateSnapshot
-from ..models import BeliefHMIINTACTDirect
 from .benchmark_data import frames
 
 
@@ -73,7 +72,7 @@ def rollout(env, policy, plan, spec, horizon, render=False):
         film.append(env.render(size=256, goal_state=plan["target"][0]))
     for t in range(horizon):
         result = policy(parent, act, observed, plan["goal"], belief, replan=t > 0)
-        if isinstance(policy.controller, BeliefHMIINTACTDirect):
+        if isinstance(result, tuple):
             act, belief = result
         else:
             act = result

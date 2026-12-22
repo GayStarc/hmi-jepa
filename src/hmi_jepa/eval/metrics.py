@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import time
 from typing import Callable, Dict, Tuple
 
@@ -102,7 +103,7 @@ def compute_contact_quadrants(
 def measure_latency_ms(
     fn: Callable[[], torch.Tensor],
     device: torch.device,
-    n_warmup: int = 10,
+    n_warmup: int = 24,
     n_iters: int = 50,
 ) -> Tuple[float, float]:
     """Synchronized mean and p95 latency in milliseconds (CUDA Events on GPU, perf_counter on CPU)."""
@@ -111,23 +112,29 @@ def measure_latency_ms(
     for _ in range(n_warmup):
         fn()
 
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
+    enabled = gc.isenabled()
+    gc.collect(0)
+    gc.disable()
+    try:
         times = []
-        for _ in range(n_iters):
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            start.record(torch.cuda.current_stream(device))
-            fn()
-            end.record(torch.cuda.current_stream(device))
-            torch.cuda.synchronize(device)
-            times.append(start.elapsed_time(end))
-    else:
-        times = []
-        for _ in range(n_iters):
-            t0 = time.perf_counter()
-            fn()
-            times.append((time.perf_counter() - t0) * 1000.0)
-
-    arr = np.asarray(times, dtype=np.float64)
-    return float(arr.mean()), float(np.percentile(arr, 95))
+        if device.type == "cuda":
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            stream = torch.cuda.current_stream(device)
+            start.record(stream)
+            end.record(stream)
+            end.synchronize()
+            for _ in range(n_iters):
+                start.record(stream)
+                fn()
+                end.record(stream)
+                end.synchronize()
+                times.append(start.elapsed_time(end))
+        else:
+            for _ in range(n_iters):
+                t0 = time.perf_counter()
+                fn()
+                times.append((time.perf_counter() - t0) * 1000.0)
+    finally:
+        if enabled:
+            gc.enable()
+    return float(np.mean(times)), float(np.percentile(times, 95))

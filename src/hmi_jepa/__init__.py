@@ -19,7 +19,7 @@ __all__ = [
     "TRANSPORT_REGISTRY",
     "CONTROLLER_REGISTRY",
 ]
-__version__ = "4.0.0"
+__version__ = "5.0.0"
 
 # Load registration decorators consistently, including for library-only callers.
 from . import envs, models, samplers  # noqa: E402,F401

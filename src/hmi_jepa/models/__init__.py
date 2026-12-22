@@ -26,15 +26,25 @@ from .transport import (
     exact_linear_bayes_transport,
 )
 from .denoised import DenoisedHMI0, MixtureTransport, SpatialResidualGate
-from .geometry import MonotoneUnwarp
+from .geometry import MonotoneUnwarp, SmoothMonotoneUnwarp
+from .mixture_v5 import CrossChannelMixture
+from .belief_v5 import AmortizedT2ZSubspaceController
 from .intent import BeliefHMIINTACTDirect, SubspaceHMIINTACTDirect
 from .policy import CounterfactualPolicy
 from .world_model import VisualJEPAWorldModel
 
 __all__ = [
+    "CrossChannelMixture",
+    "SmoothMonotoneUnwarp",
+    "AmortizedT2ZSubspaceController",
     "CounterfactualPolicy",
-    "AJEPAIDMBundle", "DenoisedHMI0", "MixtureTransport", "SpatialResidualGate",
-    "MonotoneUnwarp", "BeliefHMIINTACTDirect", "SubspaceHMIINTACTDirect",
+    "AJEPAIDMBundle",
+    "DenoisedHMI0",
+    "MixtureTransport",
+    "SpatialResidualGate",
+    "MonotoneUnwarp",
+    "BeliefHMIINTACTDirect",
+    "SubspaceHMIINTACTDirect",
     "VanillaCNN",
     "CoordConvCNN",
     "PatchViTTiny",
