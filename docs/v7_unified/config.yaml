@@ -1,0 +1,139 @@
+seeds:
+- 0
+- 1
+- 2
+cache_workers: 12
+rollout_workers: 6
+device: cuda
+output_dir: runs/v7_unified
+encoder:
+  name: coord_moments
+  kwargs:
+    latent_dim: 48
+    base_channels: 16
+regularizer:
+  name: sigreg_idm
+  kwargs:
+    sigreg_weight: 0.15
+    idm_weight: 1.5
+    lookback_weight: 0.1
+baselines:
+  sigreg:
+    sigreg_weight: 0.15
+  fork_lookback:
+    sigreg_weight: 0.05
+    lookback_weight: 0.2
+  a_jepa:
+    ajepa_weight: 0.2
+geometry:
+  name: smooth_monotone_unwarp
+  regularizer:
+    name: a_jepa
+    kwargs:
+      ajepa_weight: 0.2
+cem:
+  n_iters: 3
+  pop_size: 128
+  elite_frac: 0.15
+transports:
+  rigid_cwm: {}
+  hmi_0_denoised:
+    gamma: 2.0
+    floor_fraction: 0.85
+    spatial: true
+  hmi_moe_v5:
+    gamma: 2.0
+    floor_fraction: 0.85
+    spatial: true
+    modes: 4
+    rank: 4
+    min_std: 0.06
+    max_std: 2.0
+controllers:
+  intact_direct:
+    mode: readout
+  cwm_intact_direct:
+    mode: readout
+  hmi_intact_direct:
+    mode: readout
+  hmi_intact_subspace:
+    mode: feat
+    intent_dim: 16
+  subspace_belief_v5:
+    mode: feat
+    intent_dim: 16
+    rho: 1.0
+  unified_hmi_v6:
+    mode: feat
+    intent_dim: 16
+data:
+  factual: 3072
+  forks: 384
+  test: 768
+  episodes: 112
+  persistence: 5
+train:
+  batch: 192
+  wm_epochs: 14
+  calibration_steps: 275
+  head_steps: 80
+  actor_steps: 320
+  refine_steps: 130
+  lr: 0.002
+eval:
+  plans: 64
+  horizon: 4
+  latency_iters: 100
+  cuda_graph: true
+  compile: false
+regimes:
+  gain_reach:
+    env: gain_reach
+    kwargs:
+      gain_lambda: 1.0
+    target:
+    - 0
+    - 2
+    tolerance: 0.2
+  contact_push:
+    env: contact_push
+    kwargs: {}
+    target:
+    - 2
+    - 4
+    tolerance: 0.08
+  wall_bounce:
+    env: wall_bounce
+    kwargs: {}
+    target:
+    - 0
+    - 2
+    tolerance: 0.12
+  cube_push:
+    env: ogbench_cube_3d
+    kwargs:
+      regime: cube_contact
+      require_mujoco: true
+    target:
+    - 3
+    - 6
+    tolerance: 0.02
+  scene_drawer:
+    env: ogbench_scene_3d
+    kwargs:
+      regime: scene_drawer
+      require_mujoco: true
+    target:
+    - 3
+    - 4
+    tolerance: 0.015
+  scene_button:
+    env: ogbench_scene_3d
+    kwargs:
+      regime: scene_button
+      require_mujoco: true
+    target:
+    - 3
+    - 4
+    tolerance: 0.5
+    ee_tolerance: 0.02

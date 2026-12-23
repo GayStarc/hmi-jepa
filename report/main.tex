@@ -1,0 +1,468 @@
+\documentclass{article}
+
+% Official NeurIPS 2021 preprint style (strict <= 9-page main body + references + appendices)
+\PassOptionsToPackage{numbers, compress}{natbib}
+\usepackage[preprint]{neurips_2021}
+
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{enumitem}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=blue!60!black,
+    urlcolor=blue!60!black
+}
+
+\newtheorem{theorem}{Theorem}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Var}{\mathrm{Var}}
+\newcommand{\Cov}{\mathrm{Cov}}
+\newcommand{\tr}{\mathrm{tr}}
+\newcommand{\cT}{\mathcal{T}}
+\newcommand{\cL}{\mathcal{L}}
+
+\setlength{\textfloatsep}{7pt plus 2pt minus 2pt}
+\setlength{\floatsep}{5pt plus 2pt minus 2pt}
+\setlength{\intextsep}{5pt plus 2pt minus 2pt}
+\setlength{\abovecaptionskip}{3.5pt}
+\setlength{\belowcaptionskip}{2pt}
+
+\title{Where Does Counterfactual JEPA Break? Hindsight Mental-Model Imagination for Contact-Rich and Search-Free Control}
+
+\author{%
+  CV Course Project Group \\
+  Department of Computer Science \\
+  \texttt{HMI-JEPA \& CF-LeapBench Technical Report}
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Joint-Embedding Predictive Architectures (JEPAs) have emerged as a leading paradigm for visual world modeling, yet their ability to perform \emph{individual counterfactual reasoning}---predicting what would have happened under an alternative action $a'$ from the same visual state and unobserved disturbance $\varepsilon_t$---breaks down whenever physics is non-smooth.
+Standard counterfactual residual reuse (\texttt{CWM}) assumes smooth additive dynamics and rigidly copies the observed prediction error onto any alternative action, producing severe hallucinations across contact switches, motor gain faults, and reflections.
+We formulate the problem of non-smooth counterfactual reasoning and closed-loop visual control for JEPA world models and introduce \textbf{\texttt{CF-LeapBench}}, a visual exact-replay benchmark spanning 2D physics (\texttt{GainReach}, \texttt{ContactPush}, \texttt{WallBounce}) and 3D MuJoCo UR5e robotic manipulation (\texttt{Cube-Push}, \texttt{Scene-Drawer}, \texttt{Scene-Button}) across both counterfactual prediction and multi-step image-goal control.
+To solve both challenges without retraining the visual backbone, we propose \textbf{Hindsight Mental-Model Imagination JEPA (\texttt{HMI-JEPA})}, a unified post-hoc framework built on frozen visual JEPA representations.
+For counterfactual prediction, \texttt{HMI-JEPA} combines a \textbf{Static-Region Filter}---which suppresses unchanged, uncontacted image regions without masks or paired forks and plugs directly into frozen \texttt{DINOv3} patch tokens---with \textbf{Physical Error Adaptation} trained via sparse or zero-reset forks.
+For real-time control, an \textbf{Online Hindsight Policy} accumulates action-conditioned disturbance beliefs purely from RGB images and actions to predict control commands in a single forward pass.
+Across all six tasks on \texttt{CF-LeapBench} (3 paired seeds), \texttt{HMI-JEPA} achieves state-of-the-art counterfactual prediction on every task ($\mathbf{56.0\%}$ mean $\mathrm{CF}\text{-}R^2$ vs.\ $1.8\%$ for \texttt{CWM} and $3.0\%$ for \texttt{A$^2$-JEPA}), slashes 3D ghost-collision RMSE ($27.6\to 9.4\,$mm on cubes; $41.2\to 10.7\,$mm on frozen \texttt{DINOv3}), sweeps 6/6 tasks on Step-1 control ($\mathbf{76.7\%}$), and reaches the highest overall 4-step closed-loop success rate ($\mathbf{84.9\%}$ vs.\ $72.1\%$ for \texttt{CWM}/\texttt{A$^2$-JEPA} and $55.9\%$ for \texttt{INTACT}) at $\mathbf{0.70\,}$ms per step.
+\end{abstract}
+
+% ============================================================================
+% SECTION 1: INTRODUCTION
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Visual world models predict how physical environments evolve under candidate actions, enabling planning, control, and failure diagnosis directly from pixels~\citep{lecun2022ami,hafner2025dreamer3,hansen2024tdmpc2}.
+Rather than reconstructing control-irrelevant background pixels, \emph{Joint-Embedding Predictive Architectures} (JEPAs)~\citep{lecun2022ami} map images $o_t$ into compact latent embeddings $z_t = E_\theta(o_t)$ and predict future representations directly in latent space~\citep{assran2023ijepa,bardes2024vjepa,assran2025vjepa2,zhou2025dinowm,sobal2025pldm}.
+Recent advances have stabilized end-to-end visual JEPA training via isotropic Gaussian regularization (\texttt{LeJEPA}/\texttt{LeWM}~\citep{balestriero2025lejepa,maes2026lewm}), improved action sensitivity through forked rollouts (\texttt{Fork-JEPA}~\citep{wu2026forkjepa}) and inverse dynamics (\texttt{A$^2$-JEPA}~\citep{li2026a2jepa}), and accelerated visual planning via search-free intent-to-action control (\texttt{INTACT}~\citep{sun2026intact}).
+
+Despite this progress, deploying JEPA world models in real physical environments confronts a harder causal question on Pearl's third rung~\citep{pearl2009causality,bareinboim2022hierarchy}: \emph{individual counterfactual reasoning}.
+Suppose a robot at state $s_t$ executes action $a_t$, an unobserved episode disturbance $\varepsilon_t$ (such as a motor gain fault, unknown friction, or contact offset) perturbs the outcome to $o_{t+1}$, and we ask what would have happened under an alternative action $a'$ under that \emph{exact same} disturbance $\varepsilon_t$.
+\citet{balestriero2026cwm} recently introduced \emph{Counterfactual World Models} (\texttt{CWM}), showing that \emph{residual reuse}---copying the observed prediction residual $r_t = y_{\text{obs}} - \hat{\mu}(z_t, a_t)$ directly onto $\hat{\mu}(z_t, a')$---is rate-optimal under smooth additive physics (\emph{natura non facit saltus}).
+However, robotic manipulation is fundamentally \emph{non-smooth}: an alternative action may miss an object that was previously struck (contact break), hit an object that was previously missed (contact onset), flip the sign of an actuator gain fault, or rebound off a barrier.
+Under such physical discontinuities, rigid residual reuse hallucinates ``ghost'' object motion when no contact occurs, inverts gain-fault corrections, and degrades downstream closed-loop planning.
+Meanwhile, existing search-free controllers such as \texttt{INTACT}~\citep{sun2026intact} eliminate slow Cross-Entropy Method (CEM) trajectory search~\citep{rubinstein1999cem}, yet ignore realized episode disturbances altogether and fail when hidden faults or contact shifts arise.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.94\textwidth]{figures/fig1_benchmark_and_method.pdf}
+    \caption{\textbf{\texttt{CF-LeapBench} and \texttt{HMI-JEPA} Overview.} \emph{Top:} Six exact-replay visual tasks spanning 2D physics (\texttt{GainReach}, \texttt{ContactPush}, \texttt{WallBounce}) and 3D MuJoCo UR5e manipulation from \texttt{OGBench} (\texttt{Cube-Push}, \texttt{Scene-Drawer}, \texttt{Scene-Button}). \emph{Bottom:} Unlike \texttt{CWM}~\citep{balestriero2026cwm}, which rigidly copies observed errors ($\mathbf{K}=\mathbf{I}$) and hallucinates under physical leaps, \texttt{HMI-JEPA} builds two symmetric post-hoc modules atop frozen visual JEPA features: (1)~a Static-Region Filter + Physical Error Adaptation head ($\cT_\psi$) for counterfactual prediction, and (2)~a probe-free Online Hindsight Policy ($G_\eta$) for $0.70\,$ms search-free closed-loop control.}
+    \label{fig:overview}
+\end{figure}
+
+Our main contributions are summarized as follows:
+\begin{itemize}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+    \item We formulate the problem of \emph{non-smooth counterfactual reasoning and closed-loop visual control} for JEPA world models under physical discontinuities, and introduce \textbf{\texttt{CF-LeapBench}}, a visual benchmark covering both counterfactual prediction and image-goal control across 2D physics and 3D MuJoCo manipulation, showing that existing JEPA world models degrade sharply in these regimes.
+    \item We propose \textbf{\texttt{HMI-JEPA}}, a unified framework for non-smooth counterfactual prediction and real-time visual control. It combines a \textbf{Static-Region Filter} that filters unchanged, uncontacted regions across both compact encoders and frozen \textbf{\texttt{DINOv3}} patch tokens, \textbf{Physical Error Adaptation} that adapts observed errors across actions and objects without requiring simulator resets, and an \textbf{Online Hindsight Policy} that accumulates disturbance estimates online to predict actions directly from RGB images in a single forward pass.
+    \item We evaluate \texttt{HMI-JEPA} on \texttt{CF-LeapBench} across counterfactual prediction and multi-step image-goal control. \texttt{HMI-JEPA} achieves state-of-the-art counterfactual prediction on all six tasks with a $56.0\%$ mean $\mathrm{CF}\text{-}R^2$, and reaches the highest overall closed-loop success rate of $84.9\%$ at $0.70\,$ms per step.
+\end{itemize}
+
+% ============================================================================
+% SECTION 2: RELATED WORK
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Visual World Models and Joint-Embedding Predictive Architectures.}
+Learning predictive world models directly from high-dimensional images has become a central approach to model-based control and robotic manipulation~\citep{lecun2022ami,hafner2025dreamer3,hansen2024tdmpc2}.
+Pixel-generative and reconstruction-based world models (e.g., MAE-style decoders~\citep{he2022mae} and Dreamer~\citep{hafner2025dreamer3}) must allocate substantial capacity to modeling background textures, lighting variations, and other control-irrelevant sensory nuisances.
+To avoid pixel reconstruction, \emph{Joint-Embedding Predictive Architectures} (JEPAs)~\citep{lecun2022ami} encode observations into compact representations and predict future states strictly in latent space, demonstrating strong scaling across images (\texttt{I-JEPA}~\citep{assran2023ijepa}) and video (\texttt{V-JEPA}~\citep{bardes2024vjepa}, \texttt{V-JEPA 2}~\citep{assran2025vjepa2}, \texttt{LeVJEPA}~\citep{kuhn2026levjepa}).
+Early action-conditioned latent world models relied either on frozen pretrained vision backbones (\texttt{DINO-WM}~\citep{zhou2025dinowm} built atop \texttt{DINOv2}~\citep{oquab2024dinov2}) or multi-term variance--covariance heuristics (\texttt{VICReg}~\citep{bardes2022vicreg}, \texttt{PLDM}~\citep{sobal2025pldm}).
+Recent works have substantially simplified and scaled visual JEPA world modeling: \texttt{LeJEPA}~\citep{balestriero2025lejepa} and \texttt{LeWM}~\citep{maes2026lewm} achieve stable end-to-end training from pixels using a single isotropic Gaussian regularizer (\texttt{SIGReg}); \texttt{SADL}~\citep{sun2026sadl} analyzes representation collapse through encoder--projector demand--supply geometry; \texttt{RoboJEPA}~\citep{zholus2026robojepa} scales robotic latent world models to billions of parameters; \texttt{DPC}~\citep{kim2026dpc} introduces generative denoising predictive coding; \texttt{PAST-WM}~\citep{tran2026pastwm} tracks persistent latent state across video; and \texttt{DINOv3}~\citep{simeoni2025dinov3} provides Gram-anchored dense patch features well suited for spatial visual grounding.
+Our work operates orthogonally to backbone pretraining: \texttt{HMI-JEPA} attaches lightweight post-hoc counterfactual modules on top of either compact end-to-end JEPAs or frozen \texttt{DINOv3} backbones without retraining a single backbone weight.
+
+\paragraph{Causal Representation Learning and Action-Conditioned Dynamics.}
+High factual prediction accuracy on logged offline trajectories does not guarantee that a world model has captured true causal action effects~\citep{pearl2009causality,peters2017elements,bareinboim2022hierarchy,scholkopf2021crl,richens2024robust}.
+Recent theoretical studies show that isotropic Gaussian-regularized JEPAs recover underlying physical states only up to orthogonal rotations~\citep{klindt2026lejepawm,zhang2026controlledwm}.
+To enforce stronger structural and causal alignment, \texttt{A-JEPA}~\citep{liu2026ajepa} leverages action-modulated likelihoods and contrastive uniformity~\citep{wang2020alignment} to achieve component-wise causal state identifiability, while \texttt{Causal-JEPA}~\citep{nam2026causaljepa} and \texttt{LpWM}~\citep{kuang2026lpwm} impose object-level masking and latent sparsity.
+At the interventional (average action-effect, CATE) level, \texttt{Fork-JEPA}~\citep{wu2026forkjepa} uses same-state forked futures and predecessor lookback to distinguish true action consequences from behavior-policy confounding, whereas \texttt{A$^2$-JEPA}~\citep{li2026a2jepa} pairs Gaussian action excitation with an inverse-dynamics (\texttt{IDM}) objective atop \texttt{LeWM} to resolve continuation bias without resets.
+Crucially, however, all of these approaches target average interventional effects and do not condition on an observed transition outcome to infer \emph{individual} episode disturbances (ITE).
+
+\paragraph{Counterfactual World Models and Online Disturbance Adaptation.}
+Reasoning about individual counterfactuals---what would have happened under an alternative action given the \emph{exact same} unobserved disturbance---has been studied through structural causal models~\citep{hoyer2008anm,nasresfahany2023bijective}, counterfactually guided policy search~\citep{buesing2019cf}, physical interaction benchmarks (\texttt{CoPhy}~\citep{baradel2020cophy}), locally factored data augmentation~\citep{pitis2020cfda}, twin video rollouts~\citep{ma2026twin}, and action-discriminative MPC~\citep{qiu2026adwm}.
+Most closely related to our work, \texttt{CWM}~\citep{balestriero2026cwm} bridges causal counterfactual inference with classical disturbance-observer control~\citep{chen2016dob}, offset-free MPC~\citep{pannocchia2003offsetfree}, and iterative learning control~\citep{bristow2006ilc}, proving that \emph{residual reuse} is minimax rate-optimal under smooth additive physics (\emph{natura non facit saltus}).
+Yet physical manipulation is replete with non-smooth discontinuities---making or breaking rigid contact, articulated joint limits, tactile switches, and multiplicative actuator faults---where rigid identity residual transfer ($\mathbf{K}=\mathbf{I}$) produces severe ghost-motion hallucinations and sign-inverted errors.
+\texttt{HMI-JEPA} directly resolves this gap by replacing rigid identity reuse with a Static-Region Filter and learnable Physical Error Adaptation.
+
+\paragraph{Planning and Search-Free Control in Latent World Models.}
+Most visual JEPA world models plan at test time via sampling-based trajectory optimization such as the Cross-Entropy Method (CEM)~\citep{rubinstein1999cem,zhou2025dinowm,maes2026lewm,balestriero2026cwm}, evaluating hundreds of candidate rollouts per control step and incurring multi-millisecond latency.
+To eliminate online search, \texttt{INTACT}~\citep{sun2026intact} trains a single-pass isomorphic intent-to-action policy directly in latent space, matching or surpassing CEM at a fraction of the compute cost.
+However, \texttt{INTACT} conditions solely on the current observation and target goal, leaving it blind to unobserved episode disturbances revealed by recent execution errors.
+Our Online Hindsight Policy preserves \texttt{INTACT}'s zero-candidate sub-millisecond speed while feeding visual prediction residuals into an unsupervised controllable subspace and an action-conditioned multi-step belief update---eliminating both candidate search and privileged state probes.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Comparison of \texttt{HMI-JEPA} with representative JEPA world-model baselines.} ($\checkmark$: supported, $\triangle$: smooth/partial only, $\times$: unsupported.)}
+\label{tab:positioning}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Method} & \textbf{Visual Backbone} & \textbf{Individual CF (ITE)} & \textbf{Non-Smooth Leaps} & \textbf{Frozen DINOv3 Filter} & \textbf{Search-Free Control} & \textbf{Online Hindsight} \\
+\midrule
+\texttt{LeWM}~\citep{maes2026lewm} & \texttt{SIGReg} & $\times$ & $\times$ & $\times$ & $\times$ (CEM) & $\times$ \\
+\texttt{CWM}~\citep{balestriero2026cwm} & \texttt{SIGReg} & $\triangle$ ($\mathbf{K}=\mathbf{I}$) & $\times$ & $\times$ & $\times$ (CEM) & $\times$ \\
+\texttt{Fork-JEPA}~\citep{wu2026forkjepa} & Lookback & $\times$ (CATE) & $\times$ & $\times$ & $\times$ (CEM) & $\times$ \\
+\texttt{A$^2$-JEPA}~\citep{li2026a2jepa} & \texttt{SIGReg}+\texttt{IDM} & $\times$ (CATE) & $\times$ & $\times$ & $\times$ (CEM) & $\times$ \\
+\texttt{INTACT}~\citep{sun2026intact} & \texttt{SIGReg}+\texttt{IDM} & $\times$ & $\times$ & $\times$ & $\checkmark$ (0 cand.) & $\times$ \\
+\midrule
+\textbf{\texttt{HMI-JEPA} (Ours)} & Frozen JEPA / \texttt{DINOv3} & $\checkmark$ (MoE+Spatial) & $\checkmark$ (2D \& 3D) & $\checkmark$ (0-fork) & $\checkmark$ (0 cand., $0.7\,$ms) & $\checkmark$ (Pure RGB) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+% ============================================================================
+% SECTION 3: PROBLEM FORMULATION AND HMI-JEPA
+% ============================================================================
+\section{Problem Formulation and \texttt{HMI-JEPA}}
+\label{sec:method}
+
+\subsection{Non-Smooth Counterfactual Setup and Optimal Residual Transport}
+\label{sec:formulation}
+
+Let $s_t \in \R^{d_s}$ be the physical state, $o_t = g(s_t)$ its RGB frame, $a_t \in \R^{d_a}$ the robot command, and $\varepsilon_t \sim \nu_{s_t}$ an unobserved episode disturbance independent of $a_t$ given $s_t$, evolving as $s_{t+1}(a;\varepsilon_t) = F_s(s_t, a, \varepsilon_t)$.
+Given a frozen visual JEPA encoder $z_t = E_\theta(o_t)$ and an observed factual transition $(o_t, a, o_{t+1})$ under $\varepsilon_t$, we evaluate two coupled tasks:
+(1)~\textbf{Open-Loop Counterfactual Prediction}, estimating $Y(a') = s_{t+1}(a';\varepsilon_t)$ for an alternative action $a'\neq a$ under the same $(s_t, \varepsilon_t)$; and
+(2)~\textbf{Closed-Loop Goal-Image Control}, producing sequential commands $a_1,\dots,a_H$ purely from RGB frames and past actions to reach a target image $o_{\text{goal}}$ realized under the same $\varepsilon_t$.
+
+Standard \texttt{CWM}~\citep{balestriero2026cwm} copies the observed residual $r_t = y_{\text{obs}} - \hat{\mu}(z_t, a)$ rigidly via $\hat{y}^{\text{RR}}(a') = \hat{\mu}(z_t, a') + r_t$.
+Under physical leaps, however, the true residual $r(a')$ can vanish (\emph{Hit$\to$No} contact break), flip sign (gain fault or wall reflection), or couple across coordinates (\emph{No$\to$Hit} contact onset).
+We therefore replace rigid identity reuse with context-conditioned transport $\hat{y}^{\text{HMI}}(a') = \hat{\mu}(z_t, a') + \cT_\psi(z_t, a, a', r_t)$, grounded in two concise results (proofs in Appendix~\ref{app:proofs}):
+
+\begin{theorem}[Optimal Linear Transport and Factual-vs.-Fork Dichotomy]
+\label{thm:bayes_transport}
+Let $\mathbf{\Sigma}_a = \Cov(r(a)\mid z_t)$ and $\mathbf{C}_{a',a} = \Cov(r(a'), r(a)\mid z_t)$.
+(1)~The unique minimum-norm linear MMSE map is $\mathbf{K}^\star(z_t, a, a') = \mathbf{C}_{a',a}\mathbf{\Sigma}_a^{+}$, strictly dominating both factual prediction ($\mathbf{K}=\mathbf{0}$) and \texttt{CWM} ($\mathbf{K}=\mathbf{I}$) whenever $\mathbf{C}_{a',a}\neq\mathbf{\Sigma}_a$: it recovers $\mathbf{K}^\star=\mathbf{I}$ for smooth physics, $\mathbf{K}^\star=(a'/a)\mathbf{I}$ for multiplicative gain faults, $\mathbf{K}^\star_{OA}=\mathbf{K}^\star_{OO}=\mathbf{0}$ on \emph{Hit$\to$No}, and $\mathbf{K}^\star_{OA}\neq\mathbf{0}$ on \emph{No$\to$Hit}.
+(2)~From unpaired factual data alone, marginal scales $\hat{\sigma}_j(z_t, a)$ yield a zero-fork variance gate $k_j^{\text{0-fork}} = \hat{\sigma}_j(a')\hat{\sigma}_j(a)/(\hat{\sigma}_j^2(a)+\tau_j)$ that suppresses \emph{Hit$\to$No} ghost errors ($k_j^{\text{0-fork}}\to 0$ as $\hat{\sigma}_j(a')\to 0$), whereas cross-action sign flips and off-diagonal contact couplings ($\mathbf{K}_{OA}$) are unidentifiable without coupled forks or locally persistent trajectories.
+\end{theorem}
+
+\subsection{Post-Hoc Architecture on Frozen Visual JEPAs}
+\label{sec:pipeline}
+
+\texttt{HMI-JEPA} trains lightweight modules sequentially atop a frozen visual JEPA backbone using strictly disjoint parent sets: \texttt{Factual} ($3,072$ unpaired steps), \texttt{Persistent Histories} ($112$ contiguous $5$-step episodes with fixed $\varepsilon$ and zero resets), sparse \texttt{Coupled Forks} ($326/58$ train/val pairs, replaceable by zero-reset episode pairs), and \texttt{Test} ($768$ held-out parents + $64$ image goals).
+In \textbf{Stage~1}, we either train a compact $64\times 64$ CoordConv encoder with spatial-moment skips ($48\,$D) using \texttt{SIGReg} + lookback + \texttt{IDM} purely on \texttt{Factual} RGB and actions, or adopt a completely frozen \textbf{\texttt{DINOv3}} ViT-S/16 backbone~\citep{simeoni2025dinov3} ($160\times 160 \to 10\times 10$ patches, factual-only PCA to $48\,$D); we then calibrate $(\hat{\mu}, \hat{\sigma})$ via MSE + Gaussian NLL and freeze the world model permanently.
+Detached physical readouts are used only for open-loop prediction metrics and baseline CEM; our controller never sees state labels.
+
+\paragraph{1. Counterfactual Prediction: Static-Region Filter and Physical Error Adaptation ($\cT_\psi$).}
+In \textbf{Stage~2} (0 forks, 0 masks), we subtract an estimated factual noise floor $\hat{\sigma}_{\text{floor}}^2(z_t)$ (ridge fit to the $10$th percentile of $\hat{\sigma}^2$ over $16$ reference actions) to form excess variances $v_a = [\hat{\sigma}_a^2 - \hat{\sigma}_{\text{floor}}^2]_+$ and sharpened gate $k_{\text{den}} = (\sqrt{v_a v_{a'}}/(\hat{\sigma}_a^2+\tau))^2$.
+In parallel, a factual 2-layer MLP predicts per-patch log motion energy $\hat{e}(z_t, a')$ on CNN or frozen \texttt{DINOv3} patch grids, yielding a spatial retention gate $g_{\text{patch}}$ that attenuates observed patch innovations unsupported by $a'$: $b_t = (k_{\text{den}}\odot g_{\text{patch}})\odot r_t$.
+In \textbf{Stage~3}, we add a zero-initialized $4$-mode heteroscedastic Gaussian mixture around the frozen anchor $b_t$:
+\begin{equation}
+    \cT_\psi(z_t, a, a', r_t) = b_t + \sum_{m=1}^{4} \pi_m(c)\,\Big[\big(\mathrm{diag}(d_m(c)) + \mathbf{A}_m(c)\big)\,r_t + \delta_m^{\text{nl}}(c)\Big],
+    \label{eq:moe_transport}
+\end{equation}
+where pre-outcome context $c = [z_t, a, a', a'-a, a\odot a', \hat{\sigma}_a, \hat{\sigma}_{a'}]$ drives routing, each $\mathbf{A}_m(c)$ has an exact zero diagonal (rank-$4$ for $d>6$), and training minimizes symmetric bidirectional mixture NLL ($a\leftrightarrow a'$) followed by inner-fold branch shrinkage $\alpha\in[0,1]^3$.
+The same head trains seamlessly on either sparse coupled forks or \textbf{zero-reset pseudo-forks} paired from \texttt{Persistent Histories} by high action contrast $\|a_i - a_j\|_2$ and small latent distance $\|z_i - z_j\|_2$.
+
+\paragraph{2. Real-Time Control: Online Hindsight Policy ($G_\eta$).}
+In \textbf{Stage~4}, operating strictly on frozen $48\,$D visual latents (zero state probes), we first learn a $16\,$D controllable bottleneck $u_t = W_{\text{ctrl}} z_t$ and a single-step hindsight direct actor $a_{\text{anchor}}$ symmetrically on forks.
+To accumulate disturbances across multiple steps without opposite-sign gain commands canceling out, an action-conditioned observer maps $(u_k, a_k, r_k^{(u)}, \hat{\sigma}_k^{(u)}, \Delta u_k, r_k^{(u)}\!\otimes a_k)$ to an action-invariant disturbance estimate $\hat{e}_k$ (trained with fork consistency $\|\hat{e}(a)-\hat{e}(a')\|^2$) and precision $p_k>0$ (down-weighting uninformative steps).
+Rolling out over \texttt{Persistent Histories} with a learned state-shift forgetting gate $\rho_t = \sigma(w_\rho^\top[u_t, \Delta u_t, \|\Delta u_t\|_2])\in(0,1)$ yields:
+\begin{align}
+    \Lambda_t &= \rho_t \Lambda_{t-1} + p_t, \qquad \bar{e}_t = \frac{\rho_t \Lambda_{t-1}\bar{e}_{t-1} + p_t \hat{e}_t}{\Lambda_t + \epsilon}, \nonumber \\
+    a_t &= \mathrm{clip}\!\Big(a_{\text{anchor}} + \gamma_t\,\Delta a_{\text{belief}}\big(\bar{e}_t, \log(\Lambda_t+1), u_t, m_{\text{goal}}\big)\Big),
+    \label{eq:unified_ctrl}
+\end{align}
+with $\gamma_0 \equiv 0$ preserving $a_{\text{anchor}}$ exactly on Step~1 and smoothly activating for $t\ge 1$. At deployment, $G_\eta$ executes in $\mathbf{0.70\,}$ms (CUDA graph, 0 candidate rollouts), jointly testing both the informativeness of JEPA latent residuals and the efficiency of search-free planning.
+
+% ============================================================================
+% SECTION 4: EXPERIMENTS
+% ============================================================================
+\section{Experiments on \texttt{CF-LeapBench}}
+\label{sec:experiments}
+
+\subsection{Benchmark Tasks, Evaluation Metrics, and Baselines}
+\label{sec:exp_setup}
+
+\texttt{CF-LeapBench} pairs three 2D physical failure regimes with three real 3D MuJoCo UR5e robotic manipulation skills from \texttt{OGBench 1.2.2}~\citep{park2025ogbench} (Figure~\ref{fig:overview}, top), all verified for bit-exact simulator restoration ($\max|s_{\text{restored}} - s_{\text{orig}}| = 0.0$):
+\begin{itemize}[leftmargin=1.3em,itemsep=0.5pt,topsep=1pt]
+    \item \textbf{2D Physics ($64\times 64$ RGB):} \textbf{\texttt{GainReach}} (2-DOF arm with multiplicative motor gain fault $\lambda=1.0$, tol.\ $0.20$), \textbf{\texttt{ContactPush}} (pusher + free rigid block, $20.0\%$ contact rate, tol.\ $0.08$), and \textbf{\texttt{WallBounce}} (slotted barrier with elastic reflection sign flips, $18.8\%$ wall hit rate, tol.\ $0.12$).
+    \item \textbf{3D MuJoCo UR5e Manipulation ($64\times 64$ RGB, 5-step XYZ macro-actions):} \textbf{\texttt{Cube-Push}} (\texttt{CubeEnv}, free purple cube contact, $23.0\%$ hit rate, tol.\ $20\,$mm), \textbf{\texttt{Scene-Drawer}} (\texttt{SceneEnv}, articulated drawer on $160\,$mm rail, $47.6\%$ handle hit rate, tol.\ $15\,$mm), and \textbf{\texttt{Scene-Button}} (\texttt{SceneEnv}, tactile lock button toggling drawer lock and red$\leftrightarrow$white handle color, $41.9\%$ toggle rate, lock match + $20\,$mm EE tol.).
+\end{itemize}
+
+\paragraph{Metrics and Baselines.}
+We evaluate all methods across three paired seeds ($0, 1, 2$) on identical cohorts on $4\times$ PPU-ZW810E (full mean$\pm$SD in Appendix~\ref{app:tables}):
+(1)~\textbf{Counterfactual Prediction}: pooled physical displacement $\mathrm{CF}\text{-}R^2$ (\% $\uparrow$) and \emph{Hit$\to$No} ghost RMSE ($\downarrow$);
+(2)~\textbf{Multi-Step Goal-Image Control}: $64$ nontrivial goals/seed $\times 4$ sequential commands under fixed $\varepsilon_t$, measuring 4-step cumulative success rate (SR \% $\uparrow$), Step-1 SR (\% $\uparrow$), and synchronized single-step B1 latency (ms $\downarrow$).
+We compare six clean baselines/methods: \textbf{\texttt{LeWM}}~\citep{maes2026lewm} (factual forward / CEM), \textbf{\texttt{CWM}}~\citep{balestriero2026cwm} (rigid residual reuse on \texttt{LeWM} / CEM), \textbf{\texttt{Fork-JEPA}}~\citep{wu2026forkjepa} (lookback + \texttt{CWM} / CEM), \textbf{\texttt{A$^2$-JEPA}}~\citep{li2026a2jepa} (\texttt{SIGReg}+\texttt{IDM} + \texttt{CWM} / CEM), \textbf{\texttt{INTACT}}~\citep{sun2026intact} (0-candidate factual direct actor), and \textbf{\texttt{HMI-JEPA} (Ours)}.
+All CEM baselines search $3\times 128 = 384$ candidates in readout space; \texttt{INTACT} and \texttt{HMI-JEPA} sample zero candidates.
+
+\subsection{Main Results: Counterfactual Prediction and Closed-Loop Control}
+\label{sec:exp_main}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{\texttt{CF-LeapBench} Counterfactual Prediction} (3 paired seeds, $64\times 64$ RGB, physical displacement $\mathrm{CF}\text{-}R^2$ \% $\uparrow$; full mean$\pm$SD and ghost RMSE in Appendix~\ref{app:tables}). \texttt{HMI-JEPA} wins all 6/6 visual tasks, improving 6-task mean $\mathrm{CF}\text{-}R^2$ by $+54.2$ pts over \texttt{CWM} and $+53.0$ pts over \texttt{A$^2$-JEPA}.}
+\label{tab:main_cf}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccc|cccc|c@{}}
+\toprule
+ & \multicolumn{4}{c|}{\textbf{2D Physics (64$\times$64 RGB)}} & \multicolumn{4}{c|}{\textbf{3D MuJoCo UR5e (64$\times$64 RGB)}} & \textbf{All 6} \\
+\textbf{Method} & \textbf{GainReach} & \textbf{ContactPush} & \textbf{WallBounce} & \textbf{2D Avg} & \textbf{Cube-Push} & \textbf{Scene-Drawer} & \textbf{Scene-Button} & \textbf{3D Avg} & \textbf{Mean} \\
+\midrule
+\texttt{LeWM} & $46.0$ & $37.0$ & $75.3$ & $52.8$ & $19.7$ & $33.7$ & $43.8$ & $32.4$ & $42.6$ \\
+\texttt{CWM} & $-20.4$ & $-11.9$ & $86.8$ & $18.2$ & $-109.7$ & $39.1$ & $26.6$ & $-14.7$ & $1.8$ \\
+\texttt{Fork-JEPA} & $-20.5$ & $-11.5$ & $86.8$ & $18.3$ & $-110.8$ & $39.4$ & $26.5$ & $-15.0$ & $1.6$ \\
+\texttt{A$^2$-JEPA} & $-19.9$ & $-12.3$ & $86.6$ & $18.2$ & $-106.4$ & $42.5$ & $27.3$ & $-12.2$ & $3.0$ \\
+\midrule
+\textbf{\texttt{HMI-JEPA} (Ours)} & $\mathbf{65.1}$ & $\mathbf{40.8}$ & $\mathbf{89.5}$ & $\mathbf{65.1}$ & $\mathbf{21.3}$ & $\mathbf{61.3}$ & $\mathbf{57.9}$ & $\mathbf{46.8}$ & $\mathbf{56.0}$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{\texttt{CF-LeapBench} Multi-Step Goal-Image Closed-Loop Control} (3 paired seeds, 64 goals/seed $\times$ 4 commands, $64\times 64$ RGB). We report per-task 4-step success rate (\%), 6-task average 4-step SR (\textbf{Mean SR}), 6-task first-step SR (\textbf{Step-1 SR}), and single-step inference latency at batch size 1 (\textbf{Latency}, ms $\downarrow$; CUDA-graph for deterministic 0-candidate actors, synchronized eager for 384-candidate CEM). \texttt{HMI-JEPA} sweeps 6/6 on Step-1 ($\mathbf{76.7\%}$) and leads overall 4-step SR ($\mathbf{84.9\%}$) at $\mathbf{0.70\,}$ms.}
+\label{tab:main_plan}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccc|ccc|ccc@{}}
+\toprule
+ & \multicolumn{3}{c|}{\textbf{2D Physics (4-Step SR \%)}} & \multicolumn{3}{c|}{\textbf{3D MuJoCo UR5e (4-Step SR \%)}} & \textbf{Mean} & \textbf{Step-1} & \textbf{Latency} \\
+\textbf{Method} & \textbf{GainReach} & \textbf{ContactPush} & \textbf{WallBounce} & \textbf{Cube-Push} & \textbf{Scene-Drawer} & \textbf{Scene-Button} & \textbf{SR \%} & \textbf{SR \%} & \textbf{(ms) $\downarrow$} \\
+\midrule
+\texttt{LeWM} & $58.3$ & $42.7$ & $41.2$ & $49.5$ & $61.5$ & $72.4$ & $54.3$ & $46.4$ & $2.96$ \\
+\texttt{CWM} & $53.1$ & $43.2$ & $96.4$ & $64.1$ & $81.8$ & $93.8$ & $72.1$ & $62.0$ & $3.37$ \\
+\texttt{Fork-JEPA} & $49.0$ & $44.8$ & $96.4$ & $60.9$ & $81.8$ & $\mathbf{95.8}$ & $71.4$ & $60.5$ & $3.38$ \\
+\texttt{A$^2$-JEPA} & $50.5$ & $46.9$ & $95.3$ & $61.5$ & $\mathbf{83.9}$ & $94.8$ & $72.1$ & $62.1$ & $3.07$ \\
+\texttt{INTACT} & $68.8$ & $42.7$ & $48.4$ & $51.0$ & $65.1$ & $59.4$ & $55.9$ & $44.7$ & $\mathbf{0.47}$ \\
+\midrule
+\textbf{\texttt{HMI-JEPA} (Ours)} & $\mathbf{81.3}$ & $\mathbf{93.2}$ & $\mathbf{96.9}$ & $\mathbf{70.8}$ & $77.6$ & $89.6$ & $\mathbf{84.9}$ & $\mathbf{76.7}$ & $0.70$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.93\textwidth]{figures/fig5_visual_hindsight_planning.pdf}
+    \caption{\textbf{Closed-Loop Control Performance and Latency Frontier on \texttt{CF-LeapBench}} (3 seeds, mean$\pm$SD). \emph{(a)}~Pure-visual 0-candidate \texttt{HMI-JEPA} leads 2D tasks ($90.5\%$ avg) and 3D \texttt{Cube-Push} ($70.8\%$), achieving the highest 6-task Macro SR ($\mathbf{84.9\%}$). \emph{(b)}~Accuracy vs.\ B1 latency: \texttt{HMI-JEPA} ($0.70\,$ms, Step-1 $76.7\%$) dominates both 384-candidate CEM baselines ($3.0$--$3.4\,$ms) and 0-candidate \texttt{CWM+INTACT} ($68.6\%$).}
+    \label{fig:planning}
+\end{figure}
+
+Tables~\ref{tab:main_cf}--\ref{tab:main_plan} and Figure~\ref{fig:planning} present our main unified benchmark results:
+\begin{itemize}[leftmargin=1.3em,itemsep=1.5pt,topsep=1pt]
+    \item \textbf{Counterfactual Prediction (Table~\ref{tab:main_cf}):} Rigid \texttt{CWM} ($1.8\%$), \texttt{Fork-JEPA} ($1.6\%$), and \texttt{A$^2$-JEPA} ($3.0\%$) all collapse severely below factual-only \texttt{LeWM} ($42.6\%$) under multiplicative gain faults (\texttt{GainReach} $\approx -20\%$) and rigid contact switches (\texttt{ContactPush} $\approx -12\%$, 3D \texttt{Cube-Push} $\approx -106$ to $-111\%$). \textbf{\texttt{HMI-JEPA} wins all 6/6 tasks} with $\mathbf{56.0\%}$ overall mean $\mathrm{CF}\text{-}R^2$ ($\mathbf{65.1\%}$ 2D, $\mathbf{46.8\%}$ 3D). On \emph{Hit$\to$No} ghost-collision error, \texttt{HMI-JEPA} achieves a $5.0\times$ reduction on 2D \texttt{ContactPush} ($0.094\to 0.019$), a $2.9\times$ reduction on 3D \texttt{Cube-Push} ($27.6\to \mathbf{9.4\,}$mm), and a $1.7\times$ reduction on 3D \texttt{Scene-Drawer} ($23.3\to \mathbf{13.8\,}$mm), while raising \texttt{Scene-Button} lock accuracy to $\mathbf{86.3\%}$ (vs.\ $78.9\%$ \texttt{CWM}, $11.8\,$mm EE error).
+    \item \textbf{Multi-Step Goal-Image Closed-Loop Control (Table~\ref{tab:main_plan} \& Fig.~\ref{fig:planning}):} On Step-1 feedback, purely visual 0-candidate \texttt{HMI-JEPA} \textbf{sweeps all 6/6 tasks} ($\mathbf{76.7\%}$ avg vs.\ $62.1\%$ \texttt{A$^2$-JEPA} and $44.7\%$ \texttt{INTACT}), including 3D \texttt{Scene-Drawer} ($67.7\%$ vs.\ $67.2\%$) and \texttt{Scene-Button} ($87.5\%$ vs.\ $85.9\%$, $9.3\,$mm EE error). Across 4 steps, \texttt{HMI-JEPA} achieves the highest 6-task Macro SR ($\mathbf{84.9\%}$, $+29.0$ pts over disturbance-blind \texttt{INTACT}, $+12.8$ pts over \texttt{CWM}/\texttt{A$^2$-JEPA}, and $+16.3$ pts over 0-candidate \texttt{CWM+INTACT} at $68.6\%$, winning 6/6) while running at $\mathbf{0.70\,}$ms ($4.5\times$ faster than CEM, zero state probes). On Steps 2--4 of \texttt{Scene-Drawer} and \texttt{Scene-Button}, 384-candidate readout-space CEM (\texttt{A$^2$-JEPA}/\texttt{Fork-JEPA}) attains slightly higher cumulative SR by exhaustively re-searching post-contact coordinates at $4.5$--$5\times$ higher latency---a transparent speed--supervision trade-off.
+\end{itemize}
+
+\subsection{Ablations, Frozen \texttt{DINOv3} Plug-In, and Qualitative 3D Replays}
+\label{sec:exp_ablations}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Component Ablations, Zero-Reset Training, and Frozen \texttt{DINOv3} ViT-S/16 Plug-In} (3 paired seeds). \emph{Left:} Unified 6-task ablations on $4\times$ PPU-ZW810E. \emph{Right:} Frozen \texttt{DINOv3} ($160\times 160$) vs.\ compact $64\times 64$ on 3D MuJoCo \texttt{Cube-Contact}/\texttt{Cube-Gain} (RTX 4090; DINOv3 plug-in adds $0.181\,$ms over frozen backbone).}
+\label{tab:ablations}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcc|lccc@{}}
+\toprule
+\multicolumn{3}{c|}{\textbf{Unified 6-Task Component Ablations}} & \multicolumn{4}{c}{\textbf{Frozen \texttt{DINOv3} \& Zero-Reset Transfer (3D MuJoCo)}} \\
+\textbf{Variant} & \textbf{6-Task Mean} & \textbf{Cube Ghost / B1} & \textbf{Backbone + Head} & \textbf{Hit$\to$No mm} & \textbf{Gain $R^2$} & \textbf{4-Step SR} \\
+\midrule
+\texttt{HMI-0} (Static-Region Filter, 0-fork) & $45.0\%$ CF $R^2$ & $\mathbf{8.92\,}$mm & \texttt{DINOv3 + CWM} & $41.2\pm 1.7$ & $-5.3\%$ & $55.2 / 63.0\%$ \\
+\textbf{\texttt{HMI-JEPA} (+ Phys.\ Error Adapt.)} & $\mathbf{56.0\%}$ CF $R^2$ & $9.39\,$mm & \texttt{DINOv3 + Static Filter} (0-fork) & $\mathbf{10.7\pm 2.1}$ & $\mathbf{42.9\%}$ & --- \\
+\texttt{CWM+INTACT} (0-cand.\ readout) & $68.6\%$ SR & $0.51\,$ms & \texttt{DINOv3 + Zero-Reset} ($P=32$) & $12.7$ & $31.3\%$ & --- \\
+\texttt{HMI-Subspace} (1-step anchor only) & $\mathbf{85.2\%}$ SR & $0.56\,$ms & \texttt{DINOv3 + Online Policy} & --- & --- & $51.0 / 52.1\%$ \\
+\textbf{\texttt{HMI-JEPA} (Online Hindsight Policy)} & $84.9\%$ SR & $0.70\,$ms & \texttt{Compact + Zero-Reset} ($P=32$) & $8.0$ (filter) & $48.2\%$ & $\mathbf{79.2 / 80.7\%}$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.85\textwidth]{figures/fig6_dinov3_causal_heatmaps.png}
+    \caption{\textbf{Unsupervised Static-Region Filtering on Frozen \texttt{DINOv3} ViT-S/16} (3D MuJoCo \texttt{Cube-Contact}, $10\times 10$ patch grid over $160\times 160$ RGB, zero boxes, masks, forks, or backbone fine-tuning). \emph{Top (\emph{Hit$\to$No}):} When the alternative action misses the cube, our Static-Region Filter suppresses motion over the unchanged cube region ($52.5\%$ retained), cutting pooled 3-seed ghost RMSE from $41.2\pm 1.7\,$mm (\texttt{CWM}) to $\mathbf{10.7\pm 2.1\,}$mm. \emph{Bottom (\emph{Hit$\to$Hit}):} When contact persists, retention remains high ($93.1\%$).}
+    \label{fig:dinov3}
+\end{figure}
+
+Table~\ref{tab:ablations} and Figures~\ref{fig:dinov3}--\ref{fig:3d_qual} isolate the contribution of each module and test foundation-model transfer:
+\begin{enumerate}[leftmargin=1.4em,itemsep=1.5pt,topsep=1pt]
+    \item \textbf{Zero-Fork Static-Region Filter vs.\ Physical Error Adaptation:} Without a single counterfactual fork, \texttt{HMI-0} (Static-Region Filter) already attains $45.0\%$ 6-task $\mathrm{CF}\text{-}R^2$ (beating every external baseline on all 3D tasks) and cuts 3D \texttt{Cube-Push} ghost RMSE to $\mathbf{8.92\,}$mm. Adding Physical Error Adaptation lifts 6-task $\mathrm{CF}\text{-}R^2$ by $+11.0$ pts to $\mathbf{56.0\%}$, driving large gains on sign-flip and cross-channel tasks (\texttt{GainReach} $37.8\%\to 65.1\%$, \texttt{Scene-Drawer} $44.3\%\to 61.3\%$).
+    \item \textbf{Online Hindsight Policy vs.\ Single-Step Anchor:} While \texttt{HMI-Subspace} (our Step-1 anchor repeated without belief fusion) already reaches $85.2\%$ cumulative SR, our Online Hindsight Policy substantially lowers multi-step drift error at Steps 2--4 on multiplicative and contact tasks (\texttt{GainReach} Step-4 normalized error $2.12\to \mathbf{1.42}$, \texttt{ContactPush} $0.65\to \mathbf{0.51}$; Appendix~\ref{app:tables}), while beating 0-candidate \texttt{CWM+INTACT} by $+16.3$ pts across all 6 tasks.
+    \item \textbf{Plug-and-Play Frozen \texttt{DINOv3} and Zero-Reset Transfer (Fig.~\ref{fig:dinov3}):} Plugged directly onto frozen \texttt{DINOv3} ViT-S/16 ($+0.181\,$ms overhead, $1.709\,$ms end-to-end), our zero-fork Static-Region Filter suppresses 3D \texttt{Cube-Contact} ghost RMSE nearly $4\times$ ($41.2\to \mathbf{10.7\,}$mm) and boosts \texttt{Cube-Gain} $\mathrm{CF}\text{-}R^2$ from $-5.3\%$ to $\mathbf{42.9\%}$. Training Physical Error Adaptation on zero-reset pseudo-forks ($P=32$ logged episode pairs) reaches $12.3\%$ \texttt{Cube-Contact} / $48.2\%$ \texttt{Cube-Gain} on compact RGB ($31.3\%$ on \texttt{DINOv3}). Notably, frozen \texttt{DINOv3} features yield weaker probe-free control ($51.0\%$/$52.1\%$) than action-aligned compact JEPA latents ($79.2\%$/$80.7\%$) and retain slightly negative mean contact $\mathrm{CF}\text{-}R^2$ ($-6.0\%$), directly confirming that accurate closed-loop visual control requires action-aligned latent dynamics.
+\end{enumerate}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.85\textwidth]{figures/fig7_3d_mujoco_qualitative.png}
+    \caption{\textbf{Qualitative 3D MuJoCo UR5e Closed-Loop Replays} (seed 0, $64\times 64$ RGB policy input, $256\times 256$ visualization). \emph{Left (\texttt{Scene-Drawer}):} Under the same unobserved 3D offset, 384-candidate \texttt{CWM} leaves a $42.3\,$mm slide error (\textsc{fail}), whereas 0-candidate \texttt{HMI-JEPA} aligns the drawer within $1.1\,$mm (\textsc{success}). \emph{Right (\texttt{Scene-Button}):} \texttt{CWM} misses the lock toggle (handle stays red, $25.0\,$mm), whereas 0-candidate \texttt{HMI-JEPA} presses the button, turns the handle white, and reaches within $3.3\,$mm.}
+    \label{fig:3d_qual}
+\end{figure}
+
+% ============================================================================
+% SECTION 5: CONCLUSION, LIMITATIONS, AND FUTURE WORK
+% ============================================================================
+\section{Conclusion, Limitations, and Future Work}
+\label{sec:conclusion}
+
+We formulated the problem of non-smooth counterfactual reasoning and closed-loop visual control for JEPA world models, introduced the six-task 2D/3D \texttt{CF-LeapBench} benchmark, and presented \texttt{HMI-JEPA}---a unified post-hoc counterfactual framework combining a Static-Region Filter, Physical Error Adaptation, and a pure-visual Online Hindsight Policy.
+Across all six visual tasks, \texttt{HMI-JEPA} achieves state-of-the-art counterfactual prediction ($\mathbf{56.0\%}$ vs.\ $1.8\%$ \texttt{CWM} and $3.0\%$ \texttt{A$^2$-JEPA}), sweeps 6/6 on Step-1 feedback control ($\mathbf{76.7\%}$), reaches the highest overall 4-step closed-loop success ($\mathbf{84.9\%}$) at $0.70\,$ms per step, and transfers 3D ghost-collision suppression zero-fork onto frozen \texttt{DINOv3} ($41.2\to 10.7\,$mm).
+
+\paragraph{Limitations and Future Work.}
+First, while zero-reset pseudo-forks remove simulator reset requirements under persistent disturbances, sparse exact forks ($P=326$) remain stronger on abrupt contact boundaries.
+Second, frozen \texttt{DINOv3} transfers spatial ghost suppression cleanly yet still trails action-aligned compact encoders on contact $\mathrm{CF}\text{-}R^2$ and probe-free control, and our 4-step pure-visual controller still trades a small margin on Steps 2--4 of \texttt{Scene-Drawer}/\texttt{Scene-Button} against $5\times$ slower 384-candidate readout CEM.
+Promising next steps include lightweight action-aware adapters on pretrained video backbones (\texttt{DINOv3}, \texttt{V-JEPA 2}, \texttt{RoboJEPA}~\citep{zholus2026robojepa}), distributional latent denoising (\texttt{DPC}~\citep{kim2026dpc}), and deployment on real robotic manipulation hardware.
+
+% ============================================================================
+% REFERENCES
+% ============================================================================
+\clearpage
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+% ============================================================================
+% APPENDICES
+% ============================================================================
+\newpage
+\appendix
+
+\section{Complete Proof of Theorem~\ref{thm:bayes_transport}}
+\label{app:proofs}
+
+\subsection{Part 1: Bayes-Optimal Linear Residual Transport}
+\begin{proof}
+Write centered residuals $r = r(a)$, $r' = r(a')$ with $\mathbf{\Sigma}_a = \E[r r^\top]$, $\mathbf{\Sigma}_{a'} = \E[r' r'^\top]$, and $\mathbf{C}_{a',a} = \E[r' r^\top]$.
+For any $v \in \ker(\mathbf{\Sigma}_a)$, $\E[(v^\top r)^2] = 0 \implies v^\top r = 0$ a.s.\ $\implies \mathbf{C}_{a',a} v = 0$; hence $\ker(\mathbf{\Sigma}_a) \subseteq \ker(\mathbf{C}_{a',a})$ and $\mathbf{C}_{a',a}\mathbf{\Sigma}_a^{+}\mathbf{\Sigma}_a = \mathbf{C}_{a',a}$.
+Setting $\mathbf{K}^\star = \mathbf{C}_{a',a}\mathbf{\Sigma}_a^{+}$ and expanding $\mathcal{R}(\mathbf{K}) = \E\|r' - \mathbf{K} r\|^2$ gives
+\begin{equation}
+    \mathcal{R}(\mathbf{K}) = \tr\,\mathbf{\Sigma}_{a'} - \tr(\mathbf{C}_{a',a}\mathbf{\Sigma}_a^{+}\mathbf{C}_{a',a}^\top) + \tr\!\big((\mathbf{K} - \mathbf{K}^\star)\mathbf{\Sigma}_a(\mathbf{K} - \mathbf{K}^\star)^\top\big).
+\end{equation}
+Since $\mathbf{\Sigma}_a \succeq 0$, the last trace is nonnegative and vanishes iff $(\mathbf{K}-\mathbf{K}^\star)\mathbf{\Sigma}_a = 0$; thus $\mathbf{K}^\star$ is the unique minimum-Frobenius-norm minimizer. Evaluating at $\mathbf{K}=\mathbf{0}$ and $\mathbf{K}=\mathbf{I}$ gives $\mathcal{R}_{\text{factual}} - \mathcal{R}(\mathbf{K}^\star) = \tr(\mathbf{C}_{a',a}\mathbf{\Sigma}_a^{+}\mathbf{C}_{a',a}^\top) \ge 0$ and $\mathcal{R}_{\text{RR}} - \mathcal{R}(\mathbf{K}^\star) = \tr((\mathbf{I}-\mathbf{K}^\star)\mathbf{\Sigma}_a(\mathbf{I}-\mathbf{K}^\star)^\top) \ge 0$, strict whenever $\mathbf{C}_{a',a} \neq \mathbf{\Sigma}_a$.
+Specializations: (a)~additive $r' = r \implies \mathbf{K}^\star = \mathbf{I}$ on $\mathrm{range}(\mathbf{\Sigma}_a)$; (b)~gain fault $r(a) \propto a\,\varepsilon \implies \mathbf{K}^\star = (a'/a)\mathbf{I}$; (c)~for $r = [r_A; r_O]$, on \emph{Hit$\to$No} $r_O(a') = 0 \implies \mathbf{K}^\star_{OA} = \mathbf{K}^\star_{OO} = \mathbf{0}$, while on \emph{No$\to$Hit} $r_O(a) = 0 \implies \mathbf{\Sigma}_a^{+} = \mathrm{blkdiag}(\mathbf{\Sigma}_{AA}^{+}, \mathbf{0})$ and $\mathbf{K}^\star_{OA} = \mathbf{C}_{O(a'),A(a)}\mathbf{\Sigma}_{AA}^{+} \neq \mathbf{0}$.
+\end{proof}
+
+\subsection{Part 2: Factual-Only Gating vs.\ Coupled-Fork Identifiability}
+\begin{proof}
+\emph{Part~1:} Under exchangeability and action overlap, factual estimation identifies $\mu(z,a)$ and $\sigma_j^2(z,a)$. For any joint coupling of $(r(a), r(a'))$, the $L^2$ reverse triangle inequality implies $\E[(r_j(a') - r_j(a))^2 \mid z] \ge (\sigma_j(z,a') - \sigma_j(z,a))^2$. For $k_j^{\text{0-fork}} = \sigma_j(a')\sigma_j(a) / (\sigma_j^2(a) + \tau_j)$, $\sigma_j(a') \to 0 \implies k_j^{\text{0-fork}} \to 0$, whereas $\sigma_j(a') = \sigma_j(a) \gg \sqrt{\tau_j} \implies k_j^{\text{0-fork}} \to 1$.
+\emph{Part~2:} For any symmetric disturbance $\varepsilon \overset{d}{=} -\varepsilon$, the gauge transformation $G_a(\varepsilon) = \varepsilon$, $G_{a'}(\varepsilon) = -\varepsilon$ preserves all factual marginal distributions~\citep{balestriero2026cwm} while negating $\mathbf{C}_{a',a} \mapsto -\mathbf{C}_{a',a}$ and $\mathbf{K}^\star \mapsto -\mathbf{K}^\star$; similarly, action-dependent orthogonal rotations on $r_O(a')$ preserve $\mathbf{\Sigma}_{a'}$ while rotating $\mathbf{K}^\star_{OA}$. Coupled forks directly sample the joint distribution $P(r(a), r(a') \mid z_t)$, uniquely identifying $\E[r(a') \mid z_t, a, a', r(a)]$ and $\mathbf{K}^\star$ on the sampled support.
+\end{proof}
+
+% ============================================================================
+% APPENDIX B: COMPLETE 3-SEED TABLES
+% ============================================================================
+\section{Complete Three-Seed Benchmark and Ablation Tables}
+\label{app:tables}
+
+Tables~\ref{tab:app_cf_full}--\ref{tab:app_dinov3_full} provide complete three-seed mean $\pm$ sample SD records from our unified \texttt{CF-LeapBench} runs (including \texttt{A-JEPA} and \texttt{A-JEPA+Unwarp} representation diagnostics, per-step normalized control errors, \emph{Hit$\to$No} ghost RMSE, \texttt{Scene-Button} lock accuracy, and the full frozen \texttt{DINOv3} comparison).
+
+\begin{table}[ht]
+\centering
+\caption{\textbf{Full Three-Seed Counterfactual Displacement $\mathrm{CF}\text{-}R^2$ (\% $\uparrow$) and \emph{Hit$\to$No} Ghost RMSE ($\downarrow$)} on $4\times$ PPU-ZW810E.}
+\label{tab:app_cf_full}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc|cccc@{}}
+\toprule
+ & \multicolumn{6}{c|}{\textbf{Counterfactual Displacement $\mathrm{CF}\text{-}R^2$ (\%)}} & \multicolumn{4}{c}{\textbf{Hit$\to$No Ghost RMSE $\downarrow$}} \\
+\textbf{Method} & \textbf{Gain} & \textbf{Push} & \textbf{Wall} & \textbf{Cube} & \textbf{Drawer} & \textbf{Button} & \textbf{Push} & \textbf{Cube mm} & \textbf{Drawer mm} & \textbf{Btn Bit} \\
+\midrule
+\texttt{LeWM} & $46.0\pm 1.3$ & $37.0\pm 4.1$ & $75.3\pm 1.8$ & $19.7\pm 3.0$ & $33.7\pm 2.1$ & $43.8\pm 4.7$ & $0.014$ & $5.95$ & $15.58$ & $0.256$ \\
+\texttt{CWM} & $-20.4\pm 3.2$ & $-11.9\pm 4.0$ & $86.8\pm 1.0$ & $-109.7\pm 38.3$ & $39.1\pm 4.8$ & $26.6\pm 1.9$ & $0.094$ & $27.63$ & $23.34$ & $0.526$ \\
+\texttt{Fork-JEPA} & $-20.5\pm 2.9$ & $-11.5\pm 3.5$ & $86.8\pm 1.0$ & $-110.8\pm 38.8$ & $39.4\pm 5.3$ & $26.5\pm 1.9$ & $0.095$ & $27.47$ & $23.38$ & $0.530$ \\
+\texttt{A$^2$-JEPA} & $-19.9\pm 3.3$ & $-12.3\pm 3.3$ & $86.6\pm 0.7$ & $-106.4\pm 39.7$ & $42.5\pm 3.7$ & $27.3\pm 2.3$ & $0.096$ & $27.51$ & $22.75$ & $0.528$ \\
+\texttt{A-JEPA} & $-27.9\pm 2.2$ & $-42.2\pm 8.1$ & $82.3\pm 0.9$ & $-117.8\pm 39.1$ & $36.0\pm 3.4$ & $25.8\pm 1.2$ & $0.109$ & $28.36$ & $24.31$ & $0.541$ \\
+\texttt{A-JEPA+Unwarp} & $-26.3\pm 1.2$ & $-40.0\pm 6.0$ & $79.5\pm 0.5$ & $-155.3\pm 48.7$ & $28.2\pm 5.8$ & $24.0\pm 2.0$ & $0.108$ & $28.67$ & $25.03$ & $0.530$ \\
+\texttt{HMI-0} (0-fork) & $37.8\pm 2.8$ & $39.6\pm 2.8$ & $76.6\pm 1.7$ & $20.8\pm 4.5$ & $44.3\pm 2.9$ & $50.9\pm 3.1$ & $0.017$ & $\mathbf{8.92}$ & $15.03$ & $\mathbf{0.335}$ \\
+\textbf{\texttt{HMI-JEPA} (Ours)} & $\mathbf{65.1\pm 2.7}$ & $\mathbf{40.8\pm 2.5}$ & $\mathbf{89.5\pm 0.1}$ & $\mathbf{21.3\pm 4.7}$ & $\mathbf{61.3\pm 5.8}$ & $\mathbf{57.9\pm 3.4}$ & $0.019$ & $9.39$ & $\mathbf{13.78}$ & $0.354$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[ht]
+\centering
+\caption{\textbf{Full Three-Seed Control Metrics: 4-Step SR (\%), Step-1 SR (\%), and Normalized Control Error (Step 1 $\to$ Step 4)} on $4\times$ PPU-ZW810E.}
+\label{tab:app_ctrl_full}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc|cc@{}}
+\toprule
+ & \multicolumn{6}{c|}{\textbf{Step-1 Success Rate (\%) / 4-Step Success Rate (\%)}} & \multicolumn{2}{c}{\textbf{Norm.\ Error (t1 $\to$ t4)}} \\
+\textbf{Method} & \textbf{GainReach} & \textbf{ContactPush} & \textbf{WallBounce} & \textbf{Cube-Push} & \textbf{Scene-Drawer} & \textbf{Scene-Button} & \textbf{GainReach} & \textbf{ContactPush} \\
+\midrule
+\texttt{LeWM} & $39.6 / 58.3$ & $40.1 / 42.7$ & $35.9 / 41.2$ & $44.8 / 49.5$ & $51.6 / 61.5$ & $66.2 / 72.4$ & $1.98 \to 3.01$ & $1.40 \to 1.40$ \\
+\texttt{CWM} & $40.6 / 53.1$ & $39.1 / 43.2$ & $85.9 / 96.4$ & $56.8 / 64.1$ & $63.5 / 81.8$ & $85.9 / 93.8$ & $2.09 \to 4.49$ & $1.40 \to 1.45$ \\
+\texttt{Fork-JEPA} & $38.0 / 49.0$ & $42.2 / 44.8$ & $83.3 / 96.4$ & $52.6 / 60.9$ & $61.5 / 81.8$ & $85.4 / \mathbf{95.8}$ & $2.10 \to 4.50$ & $1.32 \to 1.37$ \\
+\texttt{A$^2$-JEPA} & $39.1 / 50.5$ & $44.3 / 46.9$ & $82.8 / 95.3$ & $53.7 / 61.5$ & $67.2 / \mathbf{83.9}$ & $85.4 / 94.8$ & $2.09 \to 4.39$ & $1.27 \to 1.35$ \\
+\texttt{INTACT} & $42.2 / 68.8$ & $40.6 / 42.7$ & $36.5 / 48.4$ & $44.3 / 51.0$ & $48.4 / 65.1$ & $56.3 / 59.4$ & $1.55 \to 2.20$ & $1.40 \to 1.52$ \\
+\texttt{CWM+INTACT} & $34.4 / 55.2$ & $49.0 / 53.1$ & $74.0 / 95.8$ & $48.4 / 62.0$ & $40.6 / 67.7$ & $64.1 / 77.6$ & $1.96 \to 3.44$ & $1.21 \to 1.37$ \\
+\texttt{HMI-Subspace} & $\mathbf{60.4} / 77.1$ & $\mathbf{93.2} / \mathbf{93.2}$ & $\mathbf{88.0} / 96.4$ & $\mathbf{63.5} / \mathbf{75.5}$ & $\mathbf{67.7} / 79.7$ & $\mathbf{87.5} / 89.1$ & $\mathbf{1.19} \to 2.12$ & $\mathbf{0.37} \to 0.65$ \\
+\textbf{\texttt{HMI-JEPA}} & $\mathbf{60.4} / \mathbf{81.3}$ & $\mathbf{93.2} / \mathbf{93.2}$ & $\mathbf{88.0} / \mathbf{96.9}$ & $\mathbf{63.5} / 70.8$ & $\mathbf{67.7} / 77.6$ & $\mathbf{87.5} / 89.6$ & $\mathbf{1.19} \to \mathbf{1.42}$ & $\mathbf{0.37} \to \mathbf{0.51}$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[ht]
+\centering
+\caption{\textbf{Frozen \texttt{DINOv3} ViT-S/16 ($160\times 160$) Full Comparison on 3D MuJoCo} (3 paired seeds on RTX 4090; plug-in latency $0.181\,$ms, end-to-end $1.709\,$ms; compact V6 unified control averages $83.1\pm 1.1\%$ across 5 regimes at $0.560\,$ms).}
+\label{tab:app_dinov3_full}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccc|lcc@{}}
+\toprule
+\multicolumn{5}{c|}{\textbf{Frozen \texttt{DINOv3} Counterfactual Transport}} & \multicolumn{3}{c}{\textbf{Frozen \texttt{DINOv3} 4-Step Control (SR \%)}} \\
+\textbf{Transport} & \textbf{Contact $R^2$} & \textbf{Hit$\to$No mm} & \textbf{No$\to$Hit mm} & \textbf{Gain $R^2$} & \textbf{Controller} & \textbf{Cube-Contact} & \textbf{Cube-Gain} \\
+\midrule
+\texttt{Rigid CWM} & $-482.2$ & $41.19$ & $41.74$ & $-5.3$ & \texttt{INTACT-Direct} (Rd.) & $52.1\pm 8.0$ & $\mathbf{71.4\pm 3.3}$ \\
+\texttt{HMI-0} (raw) & $-509.1$ & $43.29$ & $41.53$ & $-7.4$ & \texttt{CWM+INTACT} (Rd.) & $\mathbf{55.2\pm 3.6}$ & $63.0\pm 3.9$ \\
+\texttt{Static-Region Filter} (0-fork) & $-6.1$ & $\mathbf{10.73}$ & $26.46$ & $\mathbf{42.9}$ & \texttt{HMI-JEPA} (Online Policy) & $51.0\pm 4.8$ & $52.1\pm 7.4$ \\
+\texttt{Physical Error Adapt.} (384 forks) & $\mathbf{-6.0}$ & $10.90$ & $\mathbf{26.39}$ & $42.9$ & \textit{Compact HMI-JEPA} & \textit{79.2} & \textit{80.7} \\
+\texttt{Zero-Reset} ($P=32$ logged) & $-17.3$ & $12.66$ & $26.46$ & $31.3$ & \textit{Compact 5-Env Macro} & \multicolumn{2}{c}{\textit{83.1 $\pm$ 1.1\% (0.56\,ms)}} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+% ============================================================================
+% APPENDIX C: IMPLEMENTATION DETAILS & REPRODUCIBILITY
+% ============================================================================
+\section{Implementation Details, Hardware, and Reproducibility}
+\label{app:repro}
+
+\paragraph{Compute Infrastructure and Verification.}
+The unified six-task \texttt{CF-LeapBench} suite (18 parallel jobs: 6 tasks $\times$ 3 seeds, 288 validated metric records, 109 unit/anti-leakage/replay tests passing) executed on $4\times$ Alibaba \texttt{PPU-ZW810E} (96\,GB HBM, PyTorch 2.9.0 CUDA/Graph interface, MuJoCo 3.3.7 / OGBench 1.2.2 OSMesa rendering).
+The frozen \texttt{DINOv3} ViT-S/16 (\texttt{facebook/dinov3-vits16-pretrain-lvd1689m}, FP32) and zero-reset study ran on an NVIDIA RTX 4090 (PyTorch 2.14.1, Transformers 5.20.2, 3 paired seeds).
+Latency benchmarks use 24 GPU warmups and 100 synchronized CUDA-event measurements on GPU-resident RGB batches, excluding rendering and host transfers.
+
+\paragraph{Reproducibility Commands.}
+{\scriptsize
+\begin{verbatim}
+.venv/bin/pytest -v                                           # 109 unit, replay & anti-leakage tests
+MUJOCO_GL=osmesa python -m hmi_jepa.pipelines.benchmark_v7    # Unified 6-task benchmark (4xPPU, 3 seeds)
+python -m hmi_jepa.pipelines.benchmark_v6                     # Frozen DINOv3 & zero-reset RTX 4090 suite
+.venv/bin/python -m src.scripts.make_figures_v5               # Generate all paper figures
+(cd report && tectonic main.tex)                              # Compile NeurIPS PDF report
+\end{verbatim}}
+
+\end{document}
