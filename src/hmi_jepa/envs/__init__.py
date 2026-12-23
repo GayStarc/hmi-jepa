@@ -5,6 +5,7 @@ from .contact_push import ContactPushEnv
 from .drift_boat import DriftBoatEnv
 from .gain_reach import GainReachEnv
 from .ogbench_cube_3d import OGBenchCube3DEnv
+from .ogbench_scene_3d import OGBenchScene3DEnv
 from .wall_bounce import WallBounceEnv
 
 __all__ = [
@@ -16,5 +17,6 @@ __all__ = [
     "GainReachEnv",
     "ContactPushEnv",
     "WallBounceEnv",
+    "OGBenchScene3DEnv",
     "OGBenchCube3DEnv",
 ]

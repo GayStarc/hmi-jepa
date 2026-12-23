@@ -13,7 +13,7 @@ class MuJoCoCube(OGBenchCube3DEnv):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         if not os.environ.get("DISPLAY"):
-            os.environ.setdefault("MUJOCO_GL", "egl")
+            os.environ.setdefault("MUJOCO_GL", "osmesa" if os.path.exists("/dev/alixpu_ppu0") else "egl")
         import mujoco as mj
         from ogbench.manipspace.envs.cube_env import CubeEnv
 
@@ -130,6 +130,8 @@ class MuJoCoCube(OGBenchCube3DEnv):
             self.renderers[size] = self.mj.Renderer(s.model, size, size)
         renderer = self.renderers[size]
         renderer.update_scene(s.data, camera="front_pixels")
+        if size == 64:
+            renderer.scene.flags[self.mj.mjtRndFlag.mjRND_SHADOW] = 0
         if goal_state is not None:
             # A marker in the presentation scene only. Never fed to the policy.
             scene = renderer.scene

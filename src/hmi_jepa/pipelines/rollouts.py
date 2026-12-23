@@ -58,7 +58,7 @@ def load_demo_inputs(saved, i, device):
 
 
 @torch.inference_mode()
-def rollout(env, policy, plan, spec, horizon, render=False):
+def rollout(env, policy, plan, spec, horizon, render=False, *, state_trace=None, simulator_pool=None):
     """First command retries the logged event. Later actions continue without rolling back."""
     snapshots = list(plan["snapshots"])
     parent, act, observed = plan["parent"], plan["action"], plan["observed"]
@@ -79,15 +79,22 @@ def rollout(env, policy, plan, spec, horizon, render=False):
             act, belief = result
         else:
             act = result
-        outputs = []
-        for i, command in enumerate(act.cpu().numpy()):
-            env.restore_snapshot(snapshots[i])
-            out = env.step_with_disturbance(command, plan["eps"][i])
-            snapshots[i] = env.get_snapshot()
-            outputs.append(out)
+        if simulator_pool is not None:
+            if render:
+                raise ValueError("Presentation rendering requires a serial environment")
+            snapshots, outputs = simulator_pool.advance(snapshots, act.cpu().numpy(), plan["eps"])
+        else:
+            outputs = []
+            for i, command in enumerate(act.cpu().numpy()):
+                env.restore_snapshot(snapshots[i])
+                out = env.step_with_disturbance(command, plan["eps"][i])
+                snapshots[i] = env.get_snapshot()
+                outputs.append(out)
         if render:
             film.append(env.render(size=256, goal_state=marker))
         states = np.stack([o.next_state for o in outputs])
+        if state_trace is not None:
+            state_trace.append(states)
         errors.append(np.linalg.norm((states - plan["target"])[:, region], axis=1))
         # The predictor needs the PRE-action frame. At t=0 we retry the
         # original parent. Later commands start from the last observation.
