@@ -5,7 +5,10 @@
 **Final Paper & Presentation Handoff:**
 - **Paper PDF & LaTeX:** [`report/main.pdf`](report/main.pdf) · [`report/main.tex`](report/main.tex) · [`report/figures/`](report/figures/)
 - **Unified 6-Task V7 Results:** [`docs/v7_unified/summary.md`](docs/v7_unified/summary.md) · [`tables.tex`](docs/v7_unified/tables.tex) · [`metrics.jsonl`](docs/v7_unified/metrics.jsonl) · [`configs/benchmark_v7.yaml`](configs/benchmark_v7.yaml)
-- **3D UR5e Demo Videos (for Slides):** [`Cube-Push`](docs/videos/05_ogbench_cube_3d_robot.mp4) · [`Scene-Drawer`](docs/videos/06_ogbench_scene_drawer.mp4) · [`Scene-Button`](docs/videos/07_ogbench_scene_button.mp4)
+- **Presentation Demo Videos (`docs/videos/`):**
+  - **90s Full Showcase Reel:** [`00_presentation_reel.mp4`](docs/videos/00_presentation_reel.mp4) · [`Storyboard PNG`](docs/videos/00_presentation_reel.png)
+  - **2D Scenarios:** [`DriftBoat`](docs/videos/01_what_is_counterfactual_driftboat.mp4) · [`GainReach`](docs/videos/02_gain_fault_failure_and_planning.mp4) · [`ContactPush`](docs/videos/03_contact_ghost_collision_and_push.mp4) · [`WallBounce`](docs/videos/04_wall_bounce_reflection.mp4)
+  - **3D MuJoCo UR5e Manipulation:** [`Cube-Push`](docs/videos/05_ogbench_cube_3d_robot.mp4) · [`Scene-Drawer`](docs/videos/06_ogbench_scene_drawer.mp4) ([GIF](docs/videos/06_ogbench_scene_drawer.gif)) · [`Scene-Button`](docs/videos/07_ogbench_scene_button.mp4) ([GIF](docs/videos/07_ogbench_scene_button.gif))
 - **Frozen DINOv3 Results & Visuals:** [`docs/RESULTS.md`](docs/RESULTS.md) · [`docs/dinov3_causal_heatmaps.png`](docs/dinov3_causal_heatmaps.png) · [`docs/benchmark_v7.md`](docs/benchmark_v7.md)
 
 ---
