@@ -103,7 +103,7 @@ class WallBounceEnv(CounterfactualEnv):
             obs=obs,
             readout=self.extract_readout(nxt, prev),
             disturbance=eps.copy(),
-            info={"hit_wall": bool(hit_wall)},
+            info={"hit_wall": bool(hit_wall), "contact": bool(hit_wall)},
         )
 
     def extract_readout(self, state: np.ndarray, prev_state: Optional[np.ndarray] = None) -> np.ndarray:
